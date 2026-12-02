@@ -1296,6 +1296,20 @@ input, select, textarea {
   background: #fff7dd;
 }
 
+.payment-input.pad-pending,
+.payment-input.pad-pending:focus {
+  background: #fff2a8;
+  border-color: #a57600;
+}
+
+.fee-pad-review:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+}
+
 .subject-choices {
   display: flex;
   flex-wrap: wrap;
