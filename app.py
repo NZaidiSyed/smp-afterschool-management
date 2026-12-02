@@ -4997,7 +4997,7 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if self.handle_staffbase_get(parsed):
             return
-        if parsed.path in {"/manifest.json", "/sw.js"}:
+        if parsed.path in {"/manifest.json", "/sw.js", "/schedule-time.js"}:
             try:
                 content = (ROOT / parsed.path.lstrip("/")).read_bytes()
             except FileNotFoundError:

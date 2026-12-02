@@ -57,6 +57,10 @@ with app.db() as conn:
             "status": "C" if current else "D",
             "enrol_date": (month_start - timedelta(days=45)).isoformat(),
             "subjects": "Math, Reading" if number % 3 == 0 else "Math",
+            "rate_type": "EL" if number == 1 else "R",
+            "schedules": [
+                {"weekday": "Saturday", "start_time": "09:15", "end_time": "10:15"}
+            ] if number in {1, 2} else [],
             "std_monthly_fee": fee,
             "payment_method": ("PAD", "Credit Card", "Cash")[number % 3],
         })

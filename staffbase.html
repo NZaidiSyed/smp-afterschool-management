@@ -562,6 +562,7 @@ img{display:block;max-width:100%}
   </div>
 </div>
 
+<script src="/schedule-time.js?v=20261202"></script>
 <script>
 'use strict';
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1852,11 +1853,13 @@ function getELStudentSlots() {
     for (const sched of (s.schedules || [])) {
       const dayLong = sched.weekday || sched.day || '';
       const dayShort = shortDay[dayLong] || dayLong;
-      if (!DAYS.includes(dayShort)) continue;
+      if (!WEEKDAY_NAMES[dayShort]) continue;
       const start = sched.start || sched.start_time || '';
       const end   = sched.end   || sched.end_time   || '';
-      if (!start || !end) continue;
-      slots.push({ day: dayShort, start, end, studentName: s.student_name || s.name || 'EL Student' });
+      const startMinutes = scheduleTimeMinutes(start);
+      const endMinutes = scheduleTimeMinutes(end);
+      if (startMinutes == null || endMinutes == null || startMinutes >= endMinutes) continue;
+      slots.push({ day: dayShort, startMinutes, endMinutes, studentName: s.student_name || s.name || 'EL Student' });
     }
   }
   return slots;
@@ -1875,18 +1878,6 @@ function autoPopulateEL() {
     byDay[sl.day].push(sl);
   }
 
-  const toMins = t => { const [h,m] = (t||'15:00').split(':').map(Number); return h*60+m; };
-  const shortToLong = { Tue:'Tuesday', Wed:'Wednesday', Thu:'Thursday', Fri:'Friday', Sat:'Saturday' };
-
-  // 30-min timetable slots matching the Teacher Daily Schedule view
-  const TIME_SLOTS_MINS = [
-    { start: 900,  end: 930  }, { start: 930,  end: 960  },
-    { start: 960,  end: 990  }, { start: 990,  end: 1020 },
-    { start: 1020, end: 1050 }, { start: 1050, end: 1080 },
-    { start: 1080, end: 1110 }, { start: 1110, end: 1140 },
-    { start: 1140, end: 1170 },
-  ];
-
   // Load existing assignments, drop any previously EL-auto-populated ones (full rebuild)
   let existingAssignments = [];
   try { existingAssignments = JSON.parse(localStorage.getItem('sb_teacher_assignments') || '[]'); } catch(e) {}
@@ -1897,21 +1888,13 @@ function autoPopulateEL() {
   const daySummary = []; // e.g. ["Tue: Teacher 1: 2 students, Teacher 2: 1 student"]
 
   // Process each school day in canonical order
-  for (const day of DAYS) {
-    if (!byDay[day]) continue;
-    const longDay = shortToLong[day] || day;
-
-    // Sort students by start time
-    const daySlots = [...byDay[day]].sort((a, b) => toMins(a.start) - toMins(b.start));
-
-    // Compute which 30-min slot indices each student occupies
-    const studentSlotIndices = daySlots.map(slot => {
-      const ss = toMins(slot.start), se = toMins(slot.end);
-      return TIME_SLOTS_MINS.reduce((acc, ts, idx) => {
-        if (ts.start < se && ts.end > ss) acc.push(idx);
-        return acc;
-      }, []);
-    });
+  for (const [day, entries] of Object.entries(byDay)) {
+    const longDay = WEEKDAY_NAMES[day];
+    const daySlots = [...entries].sort((a, b) => a.startMinutes - b.startMinutes);
+    const timeSlots = scheduleTimeSlots(SCHOOL.operatingStart, SCHOOL.operatingEnd, daySlots);
+    const studentSlotIndices = daySlots.map(entry => timeSlots.flatMap((slot, index) =>
+      scheduleOverlaps(entry, slot) ? [index] : []
+    ));
 
     // Assign students to virtual teachers (Teacher 1, 2, …)
     // Rule: max 2 students sharing the same 30-min slot per teacher.
@@ -1946,14 +1929,13 @@ function autoPopulateEL() {
       const uniqueStudents = [...new Set(grp.students.map(s => s.studentName))];
       daySummaryParts.push(`${teacherLabel}: ${uniqueStudents.length} student${uniqueStudents.length > 1 ? 's' : ''}`);
       for (const slot of grp.students) {
-        const ss = toMins(slot.start), se = toMins(slot.end);
-        TIME_SLOTS_MINS.forEach((ts, idx) => {
-          if (ts.start < se && ts.end > ss) {
+        timeSlots.forEach(block => {
+          if (scheduleOverlaps(slot, block)) {
             newAssignments.push({
               weekday: longDay,
               teacherName: teacherLabel,
               studentName: slot.studentName,
-              slotIdx: idx,
+              slotStart: block.start,
               elAutoFilled: true,
             });
           }
@@ -2049,35 +2031,38 @@ function pgSchedule() {
         </div>
       `;
     } else {
-      const shortToLongDay = { 'Tue': 'Tuesday', 'Wed': 'Wednesday', 'Thu': 'Thursday', 'Fri': 'Friday', 'Sat': 'Saturday' };
-      const longDay = shortToLongDay[activeTeacherDay] || "Tuesday";
-
-      let rawAssignments = localStorage.getItem('sb_teacher_assignments');
-      let teacherAssignments = [];
-      try {
-        if (rawAssignments) teacherAssignments = JSON.parse(rawAssignments);
-      } catch (e) {
-        console.error("Error parsing teacher assignments:", e);
+      const rosterSlots = getELStudentSlots();
+      const teacherAssignments = [];
+      for (const key of ['sb_teacher_assignments', 'smp_roster_teacher_assignments']) {
+        try {
+          const records = JSON.parse(localStorage.getItem(key) || '[]');
+          if (Array.isArray(records)) teacherAssignments.push(...records);
+        } catch (error) {
+          console.error("Error parsing teacher assignments:", error);
+        }
       }
-
-      const dayAssignments = teacherAssignments.filter(a => a.weekday === longDay);
-
-      const TIME_SLOTS = [
-        { label: "3:00 - 3:30", start: 15 * 60, end: 15 * 60 + 30 },
-        { label: "3:30 - 4:00", start: 15 * 60 + 30, end: 16 * 60 },
-        { label: "4:00 - 4:30", start: 16 * 60, end: 16 * 60 + 30 },
-        { label: "4:30 - 5:00", start: 16 * 60 + 30, end: 17 * 60 },
-        { label: "5:00 - 5:30", start: 17 * 60, end: 17 * 60 + 30 },
-        { label: "5:30 - 6:00", start: 17 * 60 + 30, end: 18 * 60 },
-        { label: "6:00 - 6:30", start: 18 * 60, end: 18 * 60 + 30 },
-        { label: "6:30 - 7:00", start: 18 * 60 + 30, end: 19 * 60 },
-        { label: "7:00 - 7:30", start: 19 * 60, end: 19 * 60 + 30 }
-      ];
+      const teacherDays = Object.keys(WEEKDAY_NAMES).filter(day => DAYS.includes(day)
+        || rosterSlots.some(slot => slot.day === day)
+        || teacherAssignments.some(assignment => assignment.weekday === WEEKDAY_NAMES[day]));
+      const day = teacherDays.includes(activeTeacherDay) ? activeTeacherDay : teacherDays[0];
+      const dayAssignments = new Map();
+      for (const assignment of teacherAssignments) {
+        if (assignment.weekday !== WEEKDAY_NAMES[day]) continue;
+        const slotStart = assignment.slotStart ?? (900 + 30 * assignment.slotIdx);
+        if (!Number.isInteger(slotStart) || slotStart < 0 || slotStart >= 1440 || slotStart % 30) continue;
+        const key = JSON.stringify([assignment.studentName, slotStart]);
+        if (!dayAssignments.has(key)) dayAssignments.set(key, { ...assignment, slotStart });
+      }
+      const assignments = [...dayAssignments.values()];
+      const timeSlots = scheduleTimeSlots(SCHOOL.operatingStart, SCHOOL.operatingEnd, [
+        ...rosterSlots.filter(slot => slot.day === day),
+        ...assignments.map(assignment => ({ startMinutes: assignment.slotStart, endMinutes: assignment.slotStart + 30 })),
+      ]);
 
       // Build teacher rows from actual assignments only (no hardcoded placeholders)
       // teacherName is now stored as "Teacher 1", "Teacher 2", … — sort numerically
       const activeTeachers = new Set();
-      dayAssignments.forEach(a => { if (a.teacherName) activeTeachers.add(a.teacherName); });
+      assignments.forEach(a => { if (a.teacherName) activeTeachers.add(a.teacherName); });
       const sortedTeachers = Array.from(activeTeachers).sort((a, b) => {
         const na = parseInt(a.replace(/\D+/g, '')) || 0;
         const nb = parseInt(b.replace(/\D+/g, '')) || 0;
@@ -2086,17 +2071,17 @@ function pgSchedule() {
 
       let tbodyHtml = "";
       if (sortedTeachers.length === 0) {
-        tbodyHtml = `<tr><td colspan="${TIME_SLOTS.length + 1}" style="text-align:center;padding:32px;color:var(--tx-3);font-size:13px">
+        tbodyHtml = `<tr><td colspan="${timeSlots.length + 1}" style="text-align:center;padding:32px;color:var(--tx-3);font-size:13px">
           No assignments yet — click <strong>Auto-populate EL</strong> above to fill from the Student Roster.
         </td></tr>`;
       } else {
         sortedTeachers.forEach(teacher => {
-          const uniqueCount = new Set(dayAssignments.filter(a => a.teacherName === teacher).map(a => a.studentName)).size;
+          const uniqueCount = new Set(assignments.filter(a => a.teacherName === teacher).map(a => a.studentName)).size;
           const countBadge = `<span style="font-size:10px;font-weight:500;color:var(--teal);margin-left:5px">(${uniqueCount} student${uniqueCount !== 1 ? 's' : ''})</span>`;
           let rowHtml = `<tr><td style="font-weight:700;font-size:13px;min-width:120px;color:var(--navy)">${teacher}${countBadge}</td>`;
-          TIME_SLOTS.forEach((slot, sIdx) => {
-            const slotStudents = dayAssignments
-              .filter(a => a.teacherName === teacher && a.slotIdx === sIdx)
+          timeSlots.forEach(slot => {
+            const slotStudents = assignments
+              .filter(a => a.teacherName === teacher && a.slotStart === slot.start)
               .map(a => a.studentName);
             rowHtml += slotStudents.length > 0
               ? `<td>${slotStudents.map(name => `<div class="teacher-student-chip">${name}</div>`).join('')}</td>`
@@ -2115,8 +2100,8 @@ function pgSchedule() {
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <div class="presence-subtabs" style="display:flex;gap:6px">
-              ${DAYS.map(day => `
-                <button class="subtab ${activeTeacherDay === day ? 'active' : ''}" onclick="setTeacherActiveDay('${day}')">${day}</button>
+              ${teacherDays.map(teacherDay => `
+                <button class="subtab ${day === teacherDay ? 'active' : ''}" onclick="setTeacherActiveDay('${teacherDay}')">${teacherDay}</button>
               `).join('')}
             </div>
             <button class="btn btn-teal" onclick="autoPopulateEL()" title="Auto-fill from EL (Rate Type) student schedules in the Student Roster"><i class="ti ti-sparkles"></i> Auto-populate EL</button>
@@ -2129,7 +2114,7 @@ function pgSchedule() {
               <thead>
                 <tr>
                   <th>Teacher</th>
-                  ${TIME_SLOTS.map(slot => `<th>${slot.label}</th>`).join("")}
+                  ${timeSlots.map(slot => `<th>${slot.label}</th>`).join("")}
                 </tr>
               </thead>
               <tbody>
