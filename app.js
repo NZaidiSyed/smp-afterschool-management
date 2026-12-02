@@ -1510,7 +1510,7 @@ function parseYearFromMonthLabel(monthLabel) {
 }
 
 function currentMonthIndex() {
-  const currentMonth = state.settings.current_month || "May-26";
+  const currentMonth = state.pending_pad?.month || state.settings.current_month || "May-26";
   const index = state.months.indexOf(currentMonth);
   return index >= 0 ? index : Math.max(0, state.months.length - FEE_FUTURE_MONTHS - 1);
 }
@@ -1529,7 +1529,7 @@ function renderFeeMonthControls(months) {
   const futureButton = qs("#feeFutureMonths");
   const currentButton = qs("#feeCurrentMonths");
   if (!label || !historyButton || !futureButton || !currentButton) return;
-  const current = state.settings.current_month || "May-26";
+  const current = state.pending_pad?.month || state.settings.current_month || "May-26";
   const firstVisibleIndex = state.months.indexOf(months[0]);
   const lastVisibleIndex = state.months.indexOf(months[months.length - 1]);
   label.textContent = months.length ? `Showing ${months[0]} to ${months[months.length - 1]} - Current: ${current}` : "No fee months available";
@@ -1545,6 +1545,9 @@ function renderFeeTracker() {
     : state.fee_tracker.filter((row) => row.status.toUpperCase() === "C");
   const term = (qs("#feeSearch")?.value || "").toLowerCase();
   const rows = term ? statusRows.filter((row) => JSON.stringify(row).toLowerCase().includes(term)) : statusRows;
+  const pendingPad = state.pending_pad?.amounts || {};
+  const padMonth = state.pending_pad?.month;
+  const canVerifyPad = canDeleteStudentRecords();
   const visibleMonths = feeVisibleMonths();
   renderFeeMonthControls(visibleMonths);
   const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Total Paid (All Months)", "Current Month Balance"];
@@ -1559,7 +1562,12 @@ function renderFeeTracker() {
     money(row.std_monthly_fee),
     row.payment_method,
     row.subject_units,
-    ...visibleMonths.map((m) => `<input class="payment-input" data-student="${row.id}" data-month="${m}" value="${row.months[m] || ""}" inputmode="decimal">`),
+    ...visibleMonths.map((m) => {
+      const suggested = m === padMonth ? pendingPad[row.id] : undefined;
+      const pending = suggested !== undefined;
+      const label = escapeHtml(`${row.student_name}, ${m} payment${pending ? ", pending PAD verification" : ""}`);
+      return `<input class="payment-input${pending ? " pad-pending" : ""}" data-student="${row.id}" data-month="${m}" value="${suggested ?? (row.months[m] || "")}" aria-label="${label}" inputmode="decimal"${pending && !canVerifyPad ? " readonly" : ""}>`;
+    }),
     paymentMoney.format(row.total_paid),
     money(row.balance),
   ]);
@@ -1574,7 +1582,10 @@ function renderFeeTracker() {
   }
   body.push(totalRow(allStudents ? "All Students Total" : "Current Students Total", feeTotals(statusRows)));
   renderTable(qs("#feeTable"), headers, body, { footerLast: true });
-  document.querySelectorAll(".payment-input").forEach((input) => {
+  qs("#feePadReview").hidden = !Object.keys(pendingPad).length;
+  qs("#feePadReviewMessage").textContent = `Pending PAD payments for ${padMonth}: ${Object.keys(pendingPad).length}. Yellow amounts are excluded from paid totals until verified.`;
+  qs("#verifyPadPayments").hidden = !canVerifyPad;
+  document.querySelectorAll("#feeTable .payment-input").forEach((input) => {
     input.addEventListener("change", () => savePayment(input));
   });
   renderFeeImportPreview();
@@ -1642,14 +1653,34 @@ async function savePayment(input) {
   try {
     await api(`/api/payments/${input.dataset.student}/${input.dataset.month}`, {
       method: "PUT",
-      body: JSON.stringify({ amount: input.value }),
+      body: JSON.stringify({ amount: input.value, review_pad: input.classList.contains("pad-pending") }),
     });
     toast("Payment saved");
     await load();
   } catch (error) {
+    input.value = input.defaultValue;
     toast(error.message);
   } finally {
     input.classList.remove("saving");
+  }
+}
+
+async function verifyPadPayments() {
+  const pending = state.pending_pad;
+  if (!pending || !confirm(`Verify all pending PAD payments for ${pending.month}, including rows hidden by search?`)) return;
+  const button = qs("#verifyPadPayments");
+  button.disabled = true;
+  try {
+    const result = await api("/api/payments/verify-pad", {
+      method: "POST",
+      body: JSON.stringify({ month: pending.month }),
+    });
+    await load();
+    toast(`${result.verified} PAD payments verified`);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -4186,6 +4217,7 @@ document.querySelectorAll("[data-staff-view]").forEach((button) => {
 qs("#search").addEventListener("input", renderRoster);
 qs("#feeSearch").addEventListener("input", renderFeeTracker);
 qs("#feeStatusFilter").addEventListener("change", renderFeeTracker);
+qs("#verifyPadPayments").addEventListener("click", verifyPadPayments);
 qs("#feeHistoryMonths").addEventListener("click", () => {
   feeMonthOffset = Math.max(-(state.months.length || 0), feeMonthOffset - FEE_MONTH_WINDOW);
   renderFeeTracker();

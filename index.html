@@ -26,7 +26,7 @@
       }
     }
   </script>
-  <link rel="stylesheet" href="styles.css?v=20261107-colorful-navigation">
+  <link rel="stylesheet" href="styles.css?v=20261202-pad-review">
   <link rel="manifest" href="manifest.json">
 </head>
 <body>
@@ -237,14 +237,18 @@
           <input id="feeSearch" class="search" placeholder="Search students">
           <label class="inline-control">Status
             <select id="feeStatusFilter" class="compact-select">
+              <option value="current" selected>Current Only</option>
               <option value="all">All Students</option>
-              <option value="current">Current Only</option>
             </select>
           </label>
         </div>
       </div>
       <div class="table-wrap wide">
         <table id="feeTable"></table>
+      </div>
+      <div id="feePadReview" class="fee-pad-review" hidden>
+        <span id="feePadReviewMessage" aria-live="polite"></span>
+        <button id="verifyPadPayments" type="button" hidden>Verify PAD Payments</button>
       </div>
       <section id="feeImportPanel" class="surface import-panel collapsed">
         <div class="section-title">
@@ -526,7 +530,7 @@
               <a class="file-button ghost-file" href="/api/export/roster.csv">Download Roster CSV</a>
               <label class="inline-control">Status
                 <select id="rosterStatusFilter" class="compact-select">
-                  <option value="current">Current Only</option>
+                  <option value="current" selected>Current Only</option>
                   <option value="all">All Students</option>
                   <option value="deleted">Deleted Records</option>
                 </select>
@@ -875,7 +879,7 @@
   <div id="toast" role="status"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="student-navigation.js?v=20261030-workspace1"></script>
-  <script src="app.js?v=20261202-fee-status-totals"></script>
+  <script src="app.js?v=20261202-pad-review"></script>
   <script src="vendor/zxing-library-0.21.3.min.js"></script>
   <script src="camera-scanner.js?v=20261029-camera1"></script>
   <script src="attendance-ui.js?v=20261029-camera1"></script>

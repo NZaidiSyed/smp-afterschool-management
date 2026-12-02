@@ -4035,6 +4035,39 @@ def fee_tracker(conn):
     return rows
 
 
+def pending_pad_payments(conn, rows=None):
+    branch_id = current_branch_id(conn)
+    month = month_label(datetime.now(centre_timezone(conn, branch_id)))
+    if month not in MONTHS:
+        return {"month": month, "amounts": {}}
+    table = "public.audit_logs" if PG_MODE else "audit_logs"
+    scope = "organization_id=? AND " if PG_MODE else ""
+    params = (current_org_id(conn), branch_id) if PG_MODE else (branch_id,)
+    declined = {
+        row["entity_id"] for row in execute(
+            conn,
+            f"SELECT entity_id FROM {table} WHERE {scope}branch_id=? AND action='pad_mark_unpaid' AND entity_id LIKE ?",
+            (*params, f"%:{month}"),
+        )
+    }
+    amounts = {}
+    for row in fee_tracker(conn) if rows is None else rows:
+        student_id = str(row["id"])
+        if (row["status"].upper() == "C" and is_pad_payment_method(row["payment_method"])
+                and row["std_monthly_fee"] > 0 and not row["months"].get(month)
+                and f"{student_id}:{month}" not in declined):
+            amounts[student_id] = row["std_monthly_fee"]
+    return {"month": month, "amounts": amounts}
+
+
+def lock_pad_review(conn):
+    if PG_MODE:
+        scope = attendance_scope(conn, current_branch_id(conn))
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"pad-review:{scope}",))
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def dashboard(conn, current_month="May-26"):
     rows = fee_tracker(conn)
     month_start = month_to_date(current_month).date()
@@ -4253,28 +4286,32 @@ def next_student_number(conn):
     return int(row["n"] or 1)
 
 
-def update_payment_amount(conn, student_id, month_label, amount, source="manual", actor_email="system"):
-    existing_amount = float(get_payments(conn).get(str(student_id), {}).get(month_label, 0) or 0)
+def update_payment_amount(conn, student_id, month_label, amount, source="manual", actor_email="system", *, only_if_unpaid=False):
+    existing_amount = 0 if only_if_unpaid else get_payments(conn).get(str(student_id), {}).get(month_label, 0)
+    condition = " WHERE payments.amount=0" if only_if_unpaid else ""
+    branch_id = current_branch_id(conn)
     if PG_MODE:
-        conn.execute(
-            """
-            INSERT INTO public.payments(organization_id, student_id, month_label, amount, payment_verified, payment_source)
-            VALUES (%s,%s,%s,%s,%s,%s)
+        result = conn.execute(
+            f"""
+            INSERT INTO public.payments(organization_id, branch_id, student_id, month_label, amount, payment_verified, payment_source)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT(student_id, month_label)
             DO UPDATE SET amount=excluded.amount, payment_verified=excluded.payment_verified,
-                          payment_source=excluded.payment_source, updated_at=now()
+                          payment_source=excluded.payment_source, updated_at=now(){condition}
             """,
-            (current_org_id(conn), student_id, month_label, amount, amount > 0, source),
+            (current_org_id(conn), branch_id, student_id, month_label, amount, amount > 0, source),
         )
     else:
-        conn.execute(
-            """
-            INSERT INTO payments(student_id, month_label, amount) VALUES (?,?,?)
-            ON CONFLICT(student_id, month_label) DO UPDATE SET amount=excluded.amount
+        result = conn.execute(
+            f"""
+            INSERT INTO payments(branch_id, student_id, month_label, amount) VALUES (?,?,?,?)
+            ON CONFLICT(student_id, month_label) DO UPDATE SET amount=excluded.amount{condition}
             """,
-            (student_id, month_label, amount),
+            (branch_id, student_id, month_label, amount),
         )
-    if abs(existing_amount - float(amount or 0)) > 0.01:
+    if not result.rowcount:
+        return False
+    if existing_amount != float(amount or 0):
         record_audit(
             conn,
             "payment_update",
@@ -4285,6 +4322,7 @@ def update_payment_amount(conn, student_id, month_label, amount, source="manual"
             after={"amount": float(amount or 0), "month_label": month_label, "student_id": str(student_id), "source": source},
             actor_email=actor_email,
         )
+    return True
 
 
 def ensure_pg_defaults():
@@ -5038,9 +5076,11 @@ class Handler(SimpleHTTPRequestHandler):
                         expenses = [rowdict(row) for row in conn.execute("SELECT id, month_label, rent_expense, royalty_expense, utilities_expense, misc_expense, misc_details FROM monthly_expenses ORDER BY month_label").fetchall()]
                         backups = list_backups()
                     can_access_staff = self.require_permission("manage_staff", send_error=False)
+                    fee_rows = fee_tracker(conn)
                     payload = {
                             "students": get_students(conn, include_deleted=True),
-                            "fee_tracker": fee_tracker(conn),
+                            "fee_tracker": fee_rows,
+                            "pending_pad": pending_pad_payments(conn, fee_rows),
                             "dashboard": dashboard(conn, dashboard_month),
                             "rates": rates,
                             "months": MONTHS,
@@ -6432,6 +6472,24 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path.startswith("/api/") and not self.require_auth():
             return
         try:
+            if parsed.path == "/api/payments/verify-pad":
+                if not self.require_permission("admin"):
+                    return
+                requested_month = self.read_json().get("month")
+                with db() as conn:
+                    lock_pad_review(conn)
+                    pending = pending_pad_payments(conn)
+                    if requested_month != pending["month"]:
+                        raise ValueError("The current month has changed. Refresh Fee Tracker and try again.")
+                    verified = 0
+                    for student_id, amount in pending["amounts"].items():
+                        verified += update_payment_amount(
+                            conn, student_id if PG_MODE else int(student_id), requested_month, amount,
+                            "pad_verified", self.actor_email(), only_if_unpaid=True,
+                        )
+                    conn.commit()
+                self.send_json({"ok": True, "verified": verified})
+                return
             if parsed.path == "/api/expenses":
                 if not self.require_permission("manage_payments"):
                     return
@@ -7297,7 +7355,33 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("Unknown month")
                 payload = self.read_json()
                 with db() as conn:
-                    update_payment_amount(conn, student_id if PG_MODE else int(student_id), month_label, money(payload.get("amount")), "manual", self.actor_email())
+                    lock_pad_review(conn)
+                    rows = fee_tracker(conn)
+                    student = next((row for row in rows if str(row["id"]) == student_id), None)
+                    if student is None:
+                        raise ValueError("Student not found in this branch")
+                    pending = pending_pad_payments(conn, rows)
+                    if payload.get("review_pad") and month_label != pending["month"]:
+                        raise ValueError("The current month has changed. Refresh Fee Tracker and try again.")
+                    current_pad = (month_label == pending["month"] and student["status"].upper() == "C"
+                                   and is_pad_payment_method(student["payment_method"]))
+                    is_pending = current_pad and student_id in pending["amounts"]
+                    if payload.get("review_pad") or is_pending:
+                        if not self.require_permission("admin"):
+                            return
+                    if payload.get("review_pad") and not is_pending:
+                        raise ValueError("This PAD payment has already changed. Refresh Fee Tracker and try again.")
+                    amount = money(payload.get("amount"))
+                    if current_pad:
+                        raw = str(payload.get("amount", "")).strip()
+                        if not re.fullmatch(r"(?:\d{1,8}(?:\.\d{0,2})?|\.\d{1,2})", raw):
+                            raise ValueError("Enter a valid payment amount, or enter 0 to mark it unpaid.")
+                    update_payment_amount(conn, student_id if PG_MODE else int(student_id), month_label, amount, "manual", self.actor_email())
+                    if current_pad and amount == 0:
+                        record_audit(
+                            conn, "pad_mark_unpaid", "payment", f"{student_id}:{month_label}",
+                            f"{month_label} PAD payment marked unpaid", actor_email=self.actor_email(),
+                        )
                     conn.commit()
                 self.send_json({"ok": True})
                 return
