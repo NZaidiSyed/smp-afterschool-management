@@ -1550,7 +1550,7 @@ function renderFeeTracker() {
   const canVerifyPad = canDeleteStudentRecords();
   const visibleMonths = feeVisibleMonths();
   renderFeeMonthControls(visibleMonths);
-  const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Total Paid (All Months)", "Current Month Balance"];
+  const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Current Month Balance", "Total Paid (All Months)"];
   const body = rows.map((row) => [
     row.number,
     `<span class="${[isCurrentMonthOverdue(row) ? "overdue-name" : "", isActiveDuplicateName(row) ? "duplicate-name" : ""].filter(Boolean).join(" ")}">${row.student_name}</span>`,
@@ -1568,22 +1568,24 @@ function renderFeeTracker() {
       const label = escapeHtml(`${row.student_name}, ${m} payment${pending ? ", pending PAD verification" : ""}`);
       return `<input class="payment-input${pending ? " pad-pending" : ""}" data-student="${row.id}" data-month="${m}" value="${suggested ?? (row.months[m] || "")}" aria-label="${label}" inputmode="decimal"${pending && !canVerifyPad ? " readonly" : ""}>`;
     }),
-    paymentMoney.format(row.total_paid),
     money(row.balance),
+    paymentMoney.format(row.total_paid),
   ]);
   const totalRow = (label, totals) => [
     "", label, "", "", "", "", "", money(totals.stdFee), "", number(totals.units),
     ...visibleMonths.map((m) => paymentMoney.format(totals.months[m])),
-    paymentMoney.format(totals.totalPaid),
     money(totals.balance),
+    paymentMoney.format(totals.totalPaid),
   ];
   if (rows.length !== statusRows.length) {
     body.push(totalRow("Visible Students Subtotal", feeTotals(rows)));
   }
   body.push(totalRow(allStudents ? "All Students Total" : "Current Students Total", feeTotals(statusRows)));
   renderTable(qs("#feeTable"), headers, body, { footerLast: true });
-  qs("#feePadReview").hidden = !Object.keys(pendingPad).length;
-  qs("#feePadReviewMessage").textContent = `Pending PAD payments for ${padMonth}: ${Object.keys(pendingPad).length}. Yellow amounts are excluded from paid totals until verified.`;
+  const pendingAmounts = Object.values(pendingPad);
+  const pendingTotal = pendingAmounts.reduce((sum, amount) => sum + amount, 0);
+  qs("#feePadReview").hidden = !pendingAmounts.length;
+  qs("#feePadReviewMessage").textContent = `Pending PAD students (${padMonth}): ${number(pendingAmounts.length)} · Total to verify: ${paymentMoney.format(pendingTotal)}. Yellow amounts are excluded from paid totals until verified.`;
   qs("#verifyPadPayments").hidden = !canVerifyPad;
   document.querySelectorAll("#feeTable .payment-input").forEach((input) => {
     input.addEventListener("change", () => savePayment(input));
