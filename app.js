@@ -64,6 +64,9 @@ const RECON_RULES = [
 ];
 
 const money = (value) => new Intl.NumberFormat("en-CA", { style: "currency", currency: "CAD", maximumFractionDigits: 0 }).format(value || 0);
+const paymentMoney = new Intl.NumberFormat("en-CA", {
+  style: "currency", currency: "CAD", minimumFractionDigits: 0, maximumFractionDigits: 2,
+});
 const number = (value) => new Intl.NumberFormat("en-CA", { maximumFractionDigits: 2 }).format(value || 0);
 const qs = (selector, root = document) => root.querySelector(selector);
 
@@ -1144,7 +1147,7 @@ function renderDashboard() {
   qs("#metrics").innerHTML = [
     metric("Active Students", d.active_students, "accent"),
     metric("Discontinued Students", d.discontinued_students || 0, "warning"),
-    metric(`Revenue - ${selectedMonth}`, money(selectedRevenue), "success"),
+    metric(`Revenue - ${selectedMonth}`, paymentMoney.format(selectedRevenue), "success"),
     metric("Annual Projected Revenue", money(d.annual_projected_revenue)),
     metric("Total Enrolment Units", d.total_enrolment),
     ...subjectMetrics,
@@ -1164,7 +1167,7 @@ function renderDashboard() {
   const max = Math.max(...monthlyTotals.map((m) => m.total), 1);
   qs("#barChart").innerHTML = monthlyTotals.map((m) => {
     const h = Math.max(8, Math.round((m.total / max) * 170));
-    return `<div class="bar" style="height:${h}px" title="${m.month}: ${money(m.total)}"><strong>${money(m.total)}</strong><span>${m.month}</span></div>`;
+    return `<div class="bar" style="height:${h}px" title="${m.month}: ${paymentMoney.format(m.total)}"><strong>${paymentMoney.format(m.total)}</strong><span>${m.month}</span></div>`;
   }).join("");
 
   qs("#dashboardPaymentMonth").textContent = selectedMonth;
@@ -1179,7 +1182,7 @@ function renderDashboard() {
       </div>
       <div class="mix-stats">
         <span>Expected <strong>${money(value.expected_revenue)}</strong></span>
-        <span>Collected <strong>${money(value.collected_revenue)}</strong></span>
+        <span>Collected <strong>${paymentMoney.format(value.collected_revenue)}</strong></span>
       </div>
       <div class="mix-track" title="${collectionPct}% collected"><div class="mix-fill" style="width:${collectionPct}%"></div></div>
       <small>Outstanding ${money(value.outstanding_balance)}</small>
@@ -1547,7 +1550,7 @@ function renderFeeTracker() {
   const rows = filteredFeeRows();
   const visibleMonths = feeVisibleMonths();
   renderFeeMonthControls(visibleMonths);
-  const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Total Paid", "Balance"];
+  const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Total Paid (All Months)", "Current Month Balance"];
   const body = rows.map((row) => [
     row.number,
     `<span class="${[isCurrentMonthOverdue(row) ? "overdue-name" : "", isActiveDuplicateName(row) ? "duplicate-name" : ""].filter(Boolean).join(" ")}">${row.student_name}</span>`,
@@ -1560,16 +1563,20 @@ function renderFeeTracker() {
     row.payment_method,
     row.subject_units,
     ...visibleMonths.map((m) => `<input class="payment-input" data-student="${row.id}" data-month="${m}" value="${row.months[m] || ""}" inputmode="decimal">`),
-    money(row.total_paid),
+    paymentMoney.format(row.total_paid),
     money(row.balance),
   ]);
-  const totals = feeTotals(rows);
-  body.push([
-    "", "TOTAL", "", "", "", "", "", money(totals.stdFee), "", number(totals.units),
-    ...visibleMonths.map((m) => money(totals.months[m])),
-    money(totals.totalPaid),
+  const totalRow = (label, totals) => [
+    "", label, "", "", "", "", "", money(totals.stdFee), "", number(totals.units),
+    ...visibleMonths.map((m) => paymentMoney.format(totals.months[m])),
+    paymentMoney.format(totals.totalPaid),
     money(totals.balance),
-  ]);
+  ];
+  const allTotals = feeTotals(state.fee_tracker);
+  if (rows.length !== state.fee_tracker.length) {
+    body.push(totalRow("Visible Students Subtotal", feeTotals(rows)));
+  }
+  body.push(totalRow("All Students Total", allTotals));
   renderTable(qs("#feeTable"), headers, body, { footerLast: true });
   document.querySelectorAll(".payment-input").forEach((input) => {
     input.addEventListener("change", () => savePayment(input));
