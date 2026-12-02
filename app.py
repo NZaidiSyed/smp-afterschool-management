@@ -3395,10 +3395,7 @@ def recent_months(current_month, count=13):
         current_month = "May-26"
     end = MONTHS.index(current_month)
     start = max(0, end - count + 1)
-    months = MONTHS[start : end + 1]
-    if len(months) < count:
-        months = MONTHS[:count]
-    return months[-count:]
+    return MONTHS[start : end + 1]
 
 
 def get_students(conn, include_deleted=False):
@@ -4044,7 +4041,7 @@ def dashboard(conn, current_month="May-26"):
     last_13 = recent_months(current_month, 13)
     monthly_totals = []
     for month in last_13:
-        amounts = [row["months"].get(month, 0) for row in active]
+        amounts = [row["months"].get(month, 0) for row in rows]
         monthly_totals.append({"month": month, "total": sum(amounts), "count": sum(1 for amount in amounts if amount > 0)})
     enrolment_totals = []
     for month in last_13:
@@ -4966,10 +4963,21 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if parsed.path.startswith("/api/") and not self.require_auth():
             return
+        if parsed.path == "/api/dashboard":
+            month = parse_qs(parsed.query).get("month", [""])[0]
+            if month not in MONTHS:
+                self.send_json({"ok": False, "error": "Select a valid dashboard month."}, 400)
+                return
+            with db() as conn:
+                self.send_json(dashboard(conn, month))
+            return
         if parsed.path == "/api/bootstrap":
             try:
                 with db() as conn:
                     settings = get_settings(conn)
+                    dashboard_month = parse_qs(parsed.query).get("dashboard_month", [""])[0]
+                    if dashboard_month not in MONTHS:
+                        dashboard_month = settings.get("current_month", "May-26")
                     if PG_MODE:
                         org_id = current_org_id(conn)
                         rates = [rowdict(row) for row in conn.execute("SELECT id::text AS id, subject, rate_type, monthly_fee, description FROM public.rates WHERE organization_id=%s ORDER BY subject, rate_type", (org_id,)).fetchall()]
@@ -5001,7 +5009,7 @@ class Handler(SimpleHTTPRequestHandler):
                     payload = {
                             "students": get_students(conn, include_deleted=True),
                             "fee_tracker": fee_tracker(conn),
-                            "dashboard": dashboard(conn, settings.get("current_month", "May-26")),
+                            "dashboard": dashboard(conn, dashboard_month),
                             "rates": rates,
                             "months": MONTHS,
                             "formula_manifest": FORMULA_MANIFEST,

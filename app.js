@@ -43,6 +43,7 @@ let authSession = null;
 let supabasePersistenceMode = null;
 let feeMonthOffset = 0;
 let reportSelectedMonths = [];
+let dashboardViewMonth = "";
 let activeAdminArea = "choice";
 let activeStaffView = "staff-dashboard";
 let reconSearchRenderTimer = null;
@@ -409,7 +410,11 @@ async function signInWithPassword() {
 }
 
 async function load() {
-  state = await api("/api/bootstrap");
+  const month = dashboardViewMonth;
+  const payload = await api(month ? `/api/bootstrap?dashboard_month=${encodeURIComponent(month)}` : "/api/bootstrap");
+  if (month !== dashboardViewMonth) payload.dashboard = state.dashboard;
+  payload.activePlMonth = state.activePlMonth;
+  state = payload;
   
   const role = String(currentUserRole() || "").toLowerCase();
   if (role === "staff" && !new URLSearchParams(window.location.search).has("attendance")) {
@@ -646,7 +651,7 @@ function hydrateMonthSelectors() {
   for (const selector of ["#dashboardMonth", "#settingsMonth"]) {
     const node = qs(selector);
     if (node && node.options.length !== (state.months || []).length) node.innerHTML = options;
-    if (node) node.value = state.settings.current_month || "May-26";
+    if (node) node.value = (selector === "#dashboardMonth" && state.dashboard.current_month) || state.settings.current_month || "May-26";
   }
   const reportMonths = qs("#reportMonths");
   if (reportMonths && reportMonths.options.length !== (state.months || []).length) {
@@ -1131,8 +1136,9 @@ function isActiveDuplicateName(row) {
 function renderDashboard() {
   const d = state.dashboard;
   const rows = activeRows();
+  const selectedMonth = d.current_month || state.settings.current_month || "May-26";
   const currentMonth = state.settings.current_month || "May-26";
-  const currentRevenue = rows.reduce((sum, row) => sum + (row.months[currentMonth] || 0), 0);
+  const selectedRevenue = (d.monthly_totals || []).find(({month}) => month === selectedMonth)?.total || 0;
   const currentUnpaid = rows.filter((row) => isCurrentMonthOverdue(row));
   const currentUnpaidTotal = currentUnpaid.reduce((sum, row) => sum + (row.balance || row.std_monthly_fee || 0), 0);
   const duplicateActiveCount = (state.students || []).filter((row) => isActiveDuplicateName(row)).length;
@@ -1140,7 +1146,7 @@ function renderDashboard() {
   qs("#metrics").innerHTML = [
     metric("Active Students", d.active_students, "accent"),
     metric("Discontinued Students", d.discontinued_students || 0, "warning"),
-    metric(`Revenue - ${currentMonth}`, money(currentRevenue), "success"),
+    metric(`Revenue - ${selectedMonth}`, money(selectedRevenue), "success"),
     metric("Annual Projected Revenue", money(d.annual_projected_revenue)),
     metric("Total Enrolment Units", d.total_enrolment),
     ...subjectMetrics,
@@ -1164,18 +1170,25 @@ function renderDashboard() {
   }).join("");
 
   const byMethod = {};
-  for (const row of rows) {
+  const historical = selectedMonth !== currentMonth;
+  qs("#dashboardPaymentMonth").textContent = selectedMonth;
+  for (const row of historical ? state.fee_tracker : rows) {
+    const collected = row.months[selectedMonth] || 0;
+    if (historical && !collected) continue;
     const method = paymentMethodLabel(row.payment_method);
     if (!byMethod[method]) {
       byMethod[method] = { studentCount: 0, expectedRevenue: 0, collectedRevenue: 0, outstandingBalance: 0 };
     }
     byMethod[method].studentCount += 1;
     byMethod[method].expectedRevenue += row.std_monthly_fee || 0;
-    byMethod[method].collectedRevenue += row.months[currentMonth] || 0;
+    byMethod[method].collectedRevenue += collected;
     byMethod[method].outstandingBalance += row.balance || 0;
   }
   const entries = Object.entries(byMethod).sort((a, b) => b[1].expectedRevenue - a[1].expectedRevenue);
   qs("#paymentMix").innerHTML = entries.map(([method, value]) => {
+    if (historical) {
+      return `<div class="mix-item"><strong>${escapeHtml(method)}</strong> · Collected ${money(value.collectedRevenue)}</div>`;
+    }
     const collectionPct = value.expectedRevenue > 0 ? Math.min(100, Math.round((value.collectedRevenue / value.expectedRevenue) * 100)) : 0;
     return `
     <div class="mix-item payment-mix-detail">
@@ -1188,7 +1201,7 @@ function renderDashboard() {
         <span>Collected <strong>${money(value.collectedRevenue)}</strong></span>
       </div>
       <div class="mix-track" title="${collectionPct}% collected"><div class="mix-fill" style="width:${collectionPct}%"></div></div>
-      <small>Outstanding ${money(value.outstandingBalance)}</small>
+      <small>Current outstanding ${money(value.outstandingBalance)}</small>
     </div>
   `;
   }).join("");
@@ -1353,7 +1366,8 @@ function renderPlTab() {
   const kpiLabel = qs("#plKpiMonthLabel");
   if (kpiLabel) kpiLabel.textContent = `For Selected Month (${activeMonth})`;
 
-  let expenseRecord = (state.expenses || []).find((e) => e.month_label === activeMonth);
+  const expenseRecord = (state.expenses || []).find((e) => e.month_label === activeMonth);
+  let formRecord = expenseRecord;
   let isCopied = false;
   let copiedFromLabel = "";
 
@@ -1361,14 +1375,14 @@ function renderPlTab() {
     const monthIndex = state.months.indexOf(activeMonth);
     if (monthIndex > 0) {
       copiedFromLabel = state.months[monthIndex - 1];
-      expenseRecord = (state.expenses || []).find((e) => e.month_label === copiedFromLabel);
-      if (expenseRecord) {
+      formRecord = (state.expenses || []).find((e) => e.month_label === copiedFromLabel);
+      if (formRecord) {
         isCopied = true;
       }
     }
   }
 
-  const finalRecord = expenseRecord || {
+  const finalRecord = formRecord || {
     rent_expense: 0.00,
     royalty_expense: 0.00,
     utilities_expense: 0.00,
@@ -1393,10 +1407,10 @@ function renderPlTab() {
   }
 
   const revenue = state.fee_tracker.reduce((sum, row) => sum + (row.months[activeMonth] || 0), 0);
-  const rent = finalRecord.rent_expense ? Number(finalRecord.rent_expense) : 0;
-  const royalty = finalRecord.royalty_expense ? Number(finalRecord.royalty_expense) : 0;
-  const utilities = finalRecord.utilities_expense ? Number(finalRecord.utilities_expense) : 0;
-  const misc = finalRecord.misc_expense ? Number(finalRecord.misc_expense) : 0;
+  const rent = Number(expenseRecord?.rent_expense || 0);
+  const royalty = Number(expenseRecord?.royalty_expense || 0);
+  const utilities = Number(expenseRecord?.utilities_expense || 0);
+  const misc = Number(expenseRecord?.misc_expense || 0);
   const totalExpenses = rent + royalty + utilities + misc;
   const netProfit = revenue - totalExpenses;
   const marginPercent = revenue > 0 ? (netProfit / revenue) * 100 : 0;
@@ -1540,13 +1554,12 @@ function renderFeeMonthControls(months) {
   const currentButton = qs("#feeCurrentMonths");
   if (!label || !historyButton || !futureButton || !currentButton) return;
   const current = state.settings.current_month || "May-26";
-  const currentIndex = currentMonthIndex();
   const firstVisibleIndex = state.months.indexOf(months[0]);
   const lastVisibleIndex = state.months.indexOf(months[months.length - 1]);
   label.textContent = months.length ? `Showing ${months[0]} to ${months[months.length - 1]} - Current: ${current}` : "No fee months available";
   historyButton.disabled = firstVisibleIndex <= 0;
   futureButton.disabled = lastVisibleIndex >= state.months.length - 1;
-  currentButton.disabled = feeMonthOffset === 0 || (firstVisibleIndex <= currentIndex && lastVisibleIndex >= currentIndex + FEE_FUTURE_MONTHS);
+  currentButton.disabled = feeMonthOffset === 0;
 }
 
 function renderFeeTracker() {
@@ -4223,11 +4236,19 @@ qs("#allocationForm")?.addEventListener("submit", confirmAllocation);
 qs("#addStudentAllocationBtn")?.addEventListener("click", addStudentToAllocationRow);
 
 qs("#dashboardMonth").addEventListener("change", async (event) => {
-  state.settings.current_month = event.target.value;
-  feeMonthOffset = 0;
-  reportSelectedMonths = [event.target.value];
-  await api("/api/settings", { method: "POST", body: JSON.stringify({ current_month: event.target.value }) });
-  await load();
+  const selector = event.currentTarget;
+  const month = selector.value;
+  selector.disabled = true;
+  try {
+    state.dashboard = await api(`/api/dashboard?month=${encodeURIComponent(month)}`);
+    dashboardViewMonth = month;
+    renderDashboard();
+  } catch (error) {
+    toast(`Could not load dashboard month: ${error.message}`);
+  } finally {
+    selector.value = state.dashboard.current_month;
+    selector.disabled = false;
+  }
 });
 
 qs("#reportMonths").addEventListener("change", (event) => {

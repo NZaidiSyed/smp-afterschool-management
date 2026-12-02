@@ -180,9 +180,9 @@
       <div class="section-title page-title">
         <div>
           <h2>Executive Dashboard</h2>
-          <span>Current month compared with the same month last year</span>
+          <span>Select a month to view collections and enrolment history.</span>
         </div>
-        <select id="dashboardMonth" class="compact-select"></select>
+        <select id="dashboardMonth" class="compact-select" aria-label="Dashboard month"></select>
       </div>
       <div class="metrics" id="metrics"></div>
       <div class="chart-grid">
@@ -205,7 +205,7 @@
         <section class="surface">
           <div class="section-title">
             <h2>Payment Mix</h2>
-            <span>Current month</span>
+            <span id="dashboardPaymentMonth"></span>
           </div>
           <div id="paymentMix" class="mix-list"></div>
         </section>
@@ -875,7 +875,7 @@
   <div id="toast" role="status"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="student-navigation.js?v=20261030-workspace1"></script>
-  <script src="app.js?v=20261202-centre-status-scheduling"></script>
+  <script src="app.js?v=20261202-month-records"></script>
   <script src="vendor/zxing-library-0.21.3.min.js"></script>
   <script src="camera-scanner.js?v=20261029-camera1"></script>
   <script src="attendance-ui.js?v=20261029-camera1"></script>
