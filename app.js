@@ -417,6 +417,7 @@ async function load() {
   const payload = await api(month ? `/api/bootstrap?dashboard_month=${encodeURIComponent(month)}` : "/api/bootstrap");
   if (month !== dashboardViewMonth) payload.dashboard = state.dashboard;
   payload.activePlMonth = state.activePlMonth;
+  payload.activePresenceSubTab = state.activePresenceSubTab;
   state = payload;
   
   const role = String(currentUserRole() || "").toLowerCase();
@@ -457,8 +458,7 @@ async function load() {
   }
   if (!state.activePresenceSubTab) {
     const todayName = new Date().toLocaleDateString('en-US', { weekday: 'long' });
-    const validDays = ["Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-    state.activePresenceSubTab = validDays.includes(todayName) ? todayName : "Tuesday";
+    state.activePresenceSubTab = PRESENCE_WEEKDAYS.includes(todayName) ? todayName : "Tuesday";
   }
 
   // Bootstrap state.staff from staffbase localStorage data so the staff views
@@ -698,28 +698,13 @@ function scheduleText(student) {
     .join("; ") || "-";
 }
 
-function timeToMinutes(value) {
-  const match = String(value || "").match(/^(\d{1,2}):(\d{2})/);
-  if (!match) return null;
-  return Number(match[1]) * 60 + Number(match[2]);
-}
-
-function minutesToTimeLabel(minutes) {
-  if (minutes == null) return "-";
-  const hour24 = Math.floor(minutes / 60);
-  const minute = minutes % 60;
-  const suffix = hour24 >= 12 ? "PM" : "AM";
-  const hour12 = hour24 % 12 || 12;
-  return `${hour12}:${String(minute).padStart(2, "0")} ${suffix}`;
-}
-
 function presenceEntries() {
   const weekdayRank = Object.fromEntries(PRESENCE_WEEKDAYS.map((day, index) => [day, index]));
   return (state.students || [])
     .filter((student) => !student.deleted_at && String(student.status || "").toUpperCase() === "C")
     .flatMap((student) => (student.schedules || []).map((schedule) => {
-      const startMinutes = timeToMinutes(schedule.start_time);
-      const endMinutes = timeToMinutes(schedule.end_time);
+      const startMinutes = scheduleTimeMinutes(schedule.start_time);
+      const endMinutes = scheduleTimeMinutes(schedule.end_time);
       return {
         student_id: student.id,
         student_name: student.student_name || "-",
@@ -737,124 +722,96 @@ function presenceEntries() {
 
 function saveTeacherAssignmentsToLocalStorage() {
   const allEntries = presenceEntries();
-  const TIME_SLOTS = [
-    { label: "3:00 - 3:30", start: 15 * 60, end: 15 * 60 + 30 },
-    { label: "3:30 - 4:00", start: 15 * 60 + 30, end: 16 * 60 },
-    { label: "4:00 - 4:30", start: 16 * 60, end: 16 * 60 + 30 },
-    { label: "4:30 - 5:00", start: 16 * 60 + 30, end: 17 * 60 },
-    { label: "5:00 - 5:30", start: 17 * 60, end: 17 * 60 + 30 },
-    { label: "5:30 - 6:00", start: 17 * 60 + 30, end: 18 * 60 },
-    { label: "6:00 - 6:30", start: 18 * 60, end: 18 * 60 + 30 },
-    { label: "6:30 - 7:00", start: 18 * 60 + 30, end: 19 * 60 },
-    { label: "7:00 - 7:30", start: 19 * 60, end: 19 * 60 + 30 }
-  ];
+  const results = PRESENCE_WEEKDAYS.flatMap(day => {
+    const entries = allEntries.filter(entry => entry.weekday === day);
+    const slots = presenceSlots(entries);
+    const assignments = presenceTeacherAssignments(entries, slots);
+    return assignments.flatMap((teachers, index) => entries
+      .filter(entry => teachers[entry.student_id])
+      .map(entry => ({
+        weekday: day,
+        slotStart: slots[index].start,
+        teacherName: "Teacher " + teachers[entry.student_id],
+        studentName: entry.student_name,
+      })));
+  });
+  localStorage.setItem("smp_roster_teacher_assignments", JSON.stringify(results));
+}
 
-  const results = [];
+function presenceTeacherAssignments(tableEntries, slots) {
+  const assignments = slots.map(() => ({}));
+  for (let s = 0; s < slots.length; s++) {
+    const slot = slots[s];
+    const elStudentsInSlot = tableEntries.filter(entry => {
+      const isEL = String(entry.rate_type || "").toUpperCase() === "EL";
+      return isEL && scheduleOverlaps(entry, slot);
+    });
 
-  PRESENCE_WEEKDAYS.forEach(day => {
-    const tableEntries = allEntries.filter((entry) => entry.weekday === day);
-    const assignments = Array.from({ length: TIME_SLOTS.length }, () => ({}));
+    elStudentsInSlot.sort((a, b) => a.student_name.localeCompare(b.student_name));
+    const N = elStudentsInSlot.length;
+    if (N === 0) continue;
 
-    for (let s = 0; s < TIME_SLOTS.length; s++) {
-      const slot = TIME_SLOTS[s];
-      const elStudentsInSlot = tableEntries.filter(entry => {
-        const isEL = String(entry.rate_type || "").toUpperCase() === "EL";
-        return isEL && entry.startMinutes < slot.end && entry.endMinutes > slot.start;
-      });
+    const assignedTeachersInSlot = new Set();
+    const studentsToPair = [...elStudentsInSlot];
 
-      elStudentsInSlot.sort((a, b) => a.student_name.localeCompare(b.student_name));
-      const N = elStudentsInSlot.length;
-      if (N === 0) continue;
-
-      const assignedTeachersInSlot = new Set();
-      const studentsToPair = [...elStudentsInSlot];
-
-      if (N % 2 !== 0) {
-        let leftoverEntry = null;
-        if (s > 0) {
-          for (const entry of studentsToPair) {
-            const prevTeacher = assignments[s - 1][entry.student_id];
-            if (prevTeacher) {
-              leftoverEntry = entry;
-              break;
-            }
+    if (N % 2 !== 0) {
+      let leftoverEntry = null;
+      if (s > 0) {
+        for (const entry of studentsToPair) {
+          const prevTeacher = assignments[s - 1][entry.student_id];
+          if (prevTeacher) {
+            leftoverEntry = entry;
+            break;
           }
-        }
-        if (!leftoverEntry) {
-          leftoverEntry = studentsToPair[0];
-        }
-
-        let teacherNum;
-        if (s > 0 && assignments[s - 1][leftoverEntry.student_id]) {
-          teacherNum = assignments[s - 1][leftoverEntry.student_id];
-        } else {
-          let t = 1;
-          while (assignedTeachersInSlot.has(t)) {
-            t++;
-          }
-          teacherNum = t;
-        }
-
-        assignments[s][leftoverEntry.student_id] = teacherNum;
-        assignedTeachersInSlot.add(teacherNum);
-
-        const idx = studentsToPair.indexOf(leftoverEntry);
-        if (idx > -1) {
-          studentsToPair.splice(idx, 1);
         }
       }
+      if (!leftoverEntry) {
+        leftoverEntry = studentsToPair[0];
+      }
 
-      for (let i = 0; i < studentsToPair.length; i += 2) {
-        const entry1 = studentsToPair[i];
-        const entry2 = studentsToPair[i + 1];
+      let teacherNum;
+      if (s > 0 && assignments[s - 1][leftoverEntry.student_id]) {
+        teacherNum = assignments[s - 1][leftoverEntry.student_id];
+      } else {
         let t = 1;
         while (assignedTeachersInSlot.has(t)) {
           t++;
         }
-        assignments[s][entry1.student_id] = t;
-        assignments[s][entry2.student_id] = t;
-        assignedTeachersInSlot.add(t);
+        teacherNum = t;
       }
 
-      elStudentsInSlot.forEach(entry => {
-        const teacherNum = assignments[s][entry.student_id] || 1;
-        results.push({
-          weekday: day,
-          slotIdx: s,
-          teacherName: "Teacher " + teacherNum,
-          studentName: entry.student_name
-        });
-      });
-    }
-  });
+      assignments[s][leftoverEntry.student_id] = teacherNum;
+      assignedTeachersInSlot.add(teacherNum);
 
-  localStorage.setItem('sb_teacher_assignments', JSON.stringify(results));
+      const idx = studentsToPair.indexOf(leftoverEntry);
+      if (idx > -1) {
+        studentsToPair.splice(idx, 1);
+      }
+    }
+
+    for (let i = 0; i < studentsToPair.length; i += 2) {
+      const entry1 = studentsToPair[i];
+      const entry2 = studentsToPair[i + 1];
+      let t = 1;
+      while (assignedTeachersInSlot.has(t)) {
+        t++;
+      }
+      assignments[s][entry1.student_id] = t;
+      assignments[s][entry2.student_id] = t;
+      assignedTeachersInSlot.add(t);
+    }
+  }
+  return assignments;
 }
 
-function presenceBlocks(entries) {
-  const startStr = state.settings?.operating_start || "15:00";
-  const endStr = state.settings?.operating_end || "20:00";
-  let minStart = timeToMinutes(startStr);
-  let maxEnd = timeToMinutes(endStr);
-  if (minStart == null) minStart = 15 * 60; // 3:00 PM
-  if (maxEnd == null) maxEnd = 20 * 60; // 8:00 PM
-  if (minStart >= maxEnd) {
-    minStart = 15 * 60;
-    maxEnd = 20 * 60;
-  }
-  const blocks = [];
-  for (let minutes = minStart; minutes < maxEnd; minutes += 30) {
-    blocks.push(minutes);
-  }
-  return blocks;
+function presenceSlots(entries) {
+  return scheduleTimeSlots(state.settings?.operating_start, state.settings?.operating_end, entries);
 }
 
 function renderPresence() {
   if (!qs("#presenceTable")) return;
-  saveTeacherAssignmentsToLocalStorage();
   const selectedDay = qs("#presenceDayFilter")?.value || "all";
   const allEntries = presenceEntries();
-  const visibleEntries = selectedDay === "all" ? allEntries : allEntries.filter((entry) => entry.weekday === selectedDay);
   const activeScheduledStudents = new Set(allEntries.map((entry) => String(entry.student_id)));
   const dayCounts = PRESENCE_WEEKDAYS.map((day) => {
     const dayEntries = allEntries.filter((entry) => entry.weekday === day);
@@ -865,13 +822,14 @@ function renderPresence() {
       studentsCount: distinctStudents,
     };
   });
-  const blocks = presenceBlocks(allEntries);
-  const daySeries = PRESENCE_WEEKDAYS.map((day) => ({
-    day,
-    counts: blocks.map((block) => allEntries.filter((entry) => entry.weekday === day && entry.startMinutes <= block && entry.endMinutes > block).length),
-  }));
+  const daySeries = PRESENCE_WEEKDAYS.map((day) => {
+    const entries = allEntries.filter(entry => entry.weekday === day);
+    const slots = presenceSlots(entries);
+    const counts = slots.map(slot => entries.filter(entry => scheduleOverlaps(entry, slot)).length);
+    return { day, slots, counts };
+  });
   const maxCount = Math.max(1, ...daySeries.flatMap((series) => series.counts));
-  const peak = daySeries.flatMap((series) => series.counts.map((count, index) => ({ day: series.day, count, block: blocks[index] })))
+  const peak = daySeries.flatMap((series) => series.counts.map((count, index) => ({ day: series.day, count, block: series.slots[index].start })))
     .sort((a, b) => b.count - a.count)[0] || { day: "-", count: 0, block: null };
   const quietest = [...dayCounts].sort((a, b) => a.count - b.count)[0] || { day: "-", count: 0, studentsCount: 0 };
 
@@ -894,6 +852,7 @@ function renderPresence() {
     const bottom = 34;
     const usableWidth = width - left - right;
     const usableHeight = height - top - bottom;
+    const blocks = series.slots.map(slot => slot.start);
     const points = series.counts.map((count, index) => {
       const x = left + (blocks.length === 1 ? usableWidth / 2 : (index / (blocks.length - 1)) * usableWidth);
       const y = top + usableHeight - (count / maxCount) * usableHeight;
@@ -930,88 +889,9 @@ function renderPresence() {
   });
   const tableEntries = allEntries.filter((entry) => entry.weekday === activeSubTab);
 
-  const TIME_SLOTS = [
-    { label: "3:00 - 3:30", start: 15 * 60, end: 15 * 60 + 30 },
-    { label: "3:30 - 4:00", start: 15 * 60 + 30, end: 16 * 60 },
-    { label: "4:00 - 4:30", start: 16 * 60, end: 16 * 60 + 30 },
-    { label: "4:30 - 5:00", start: 16 * 60 + 30, end: 17 * 60 },
-    { label: "5:00 - 5:30", start: 17 * 60, end: 17 * 60 + 30 },
-    { label: "5:30 - 6:00", start: 17 * 60 + 30, end: 18 * 60 },
-    { label: "6:00 - 6:30", start: 18 * 60, end: 18 * 60 + 30 },
-    { label: "6:30 - 7:00", start: 18 * 60 + 30, end: 19 * 60 },
-    { label: "7:00 - 7:30", start: 19 * 60, end: 19 * 60 + 30 }
-  ];
+  const timeSlots = presenceSlots(tableEntries);
+  const assignments = presenceTeacherAssignments(tableEntries, timeSlots);
 
-  // 1. Run dynamic teacher assignments slot-by-slot chronologically
-  const assignments = Array.from({ length: TIME_SLOTS.length }, () => ({}));
-  for (let s = 0; s < TIME_SLOTS.length; s++) {
-    const slot = TIME_SLOTS[s];
-    const elStudentsInSlot = tableEntries.filter(entry => {
-      const isEL = String(entry.rate_type || "").toUpperCase() === "EL";
-      return isEL && entry.startMinutes < slot.end && entry.endMinutes > slot.start;
-    });
-
-    // Stable sort alphabetically
-    elStudentsInSlot.sort((a, b) => a.student_name.localeCompare(b.student_name));
-    
-    const N = elStudentsInSlot.length;
-    if (N === 0) continue;
-
-    const assignedTeachersInSlot = new Set();
-    const studentsToPair = [...elStudentsInSlot];
-
-    if (N % 2 !== 0) {
-      let leftoverEntry = null;
-      if (s > 0) {
-        for (const entry of studentsToPair) {
-          const prevTeacher = assignments[s - 1][entry.student_id];
-          if (prevTeacher) {
-            leftoverEntry = entry;
-            break;
-          }
-        }
-      }
-
-      if (!leftoverEntry) {
-        leftoverEntry = studentsToPair[0];
-      }
-
-      let teacherNum;
-      if (s > 0 && assignments[s - 1][leftoverEntry.student_id]) {
-        teacherNum = assignments[s - 1][leftoverEntry.student_id];
-      } else {
-        let t = 1;
-        while (assignedTeachersInSlot.has(t)) {
-          t++;
-        }
-        teacherNum = t;
-      }
-
-      assignments[s][leftoverEntry.student_id] = teacherNum;
-      assignedTeachersInSlot.add(teacherNum);
-
-      const idx = studentsToPair.indexOf(leftoverEntry);
-      if (idx > -1) {
-        studentsToPair.splice(idx, 1);
-      }
-    }
-
-    for (let i = 0; i < studentsToPair.length; i += 2) {
-      const entry1 = studentsToPair[i];
-      const entry2 = studentsToPair[i + 1];
-
-      let t = 1;
-      while (assignedTeachersInSlot.has(t)) {
-        t++;
-      }
-
-      assignments[s][entry1.student_id] = t;
-      assignments[s][entry2.student_id] = t;
-      assignedTeachersInSlot.add(t);
-    }
-  }
-
-  // 2. Render daily presence timetable grid
   const table = qs("#presenceTable");
   if (table) {
     table.className = "presence-timetable";
@@ -1021,7 +901,7 @@ function renderPresence() {
         <tr>
           <th>Student Name</th>
           <th>Rate Type</th>
-          ${TIME_SLOTS.map(slot => `<th>${slot.label}</th>`).join("")}
+          ${timeSlots.map(slot => `<th>${slot.label}</th>`).join("")}
         </tr>
       </thead>
     `;
@@ -1046,7 +926,7 @@ function renderPresence() {
     let tbodyHtml = "<tbody>";
     
     if (sortedStudents.length === 0) {
-      tbodyHtml += `<tr><td colspan="11" class="empty-state" style="text-align: center;">No students scheduled for today.</td></tr>`;
+      tbodyHtml += `<tr><td colspan="${timeSlots.length + 2}" class="empty-state" style="text-align: center;">No students scheduled for ${activeSubTab}.</td></tr>`;
     } else {
       sortedStudents.forEach(student => {
         const isEL = String(student.rate_type || "").toUpperCase() === "EL";
@@ -1059,8 +939,8 @@ function renderPresence() {
             <td><span class="timetable-badge ${catClass}">${catLabel}</span></td>
         `;
 
-        TIME_SLOTS.forEach((slot, sIdx) => {
-          const present = student.scheduleItems.some(item => item.startMinutes < slot.end && item.endMinutes > slot.start);
+        timeSlots.forEach((slot, sIdx) => {
+          const present = student.scheduleItems.some(item => scheduleOverlaps(item, slot));
           if (present) {
             if (isEL) {
               const teacher = assignments[sIdx][student.student_id] || 1;
