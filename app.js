@@ -413,6 +413,7 @@ async function load() {
   const month = dashboardViewMonth;
   const payload = await api(month ? `/api/bootstrap?dashboard_month=${encodeURIComponent(month)}` : "/api/bootstrap");
   if (month !== dashboardViewMonth) payload.dashboard = state.dashboard;
+  payload.activePlMonth = state.activePlMonth;
   state = payload;
   
   const role = String(currentUserRole() || "").toLowerCase();
@@ -1365,7 +1366,8 @@ function renderPlTab() {
   const kpiLabel = qs("#plKpiMonthLabel");
   if (kpiLabel) kpiLabel.textContent = `For Selected Month (${activeMonth})`;
 
-  let expenseRecord = (state.expenses || []).find((e) => e.month_label === activeMonth);
+  const expenseRecord = (state.expenses || []).find((e) => e.month_label === activeMonth);
+  let formRecord = expenseRecord;
   let isCopied = false;
   let copiedFromLabel = "";
 
@@ -1373,14 +1375,14 @@ function renderPlTab() {
     const monthIndex = state.months.indexOf(activeMonth);
     if (monthIndex > 0) {
       copiedFromLabel = state.months[monthIndex - 1];
-      expenseRecord = (state.expenses || []).find((e) => e.month_label === copiedFromLabel);
-      if (expenseRecord) {
+      formRecord = (state.expenses || []).find((e) => e.month_label === copiedFromLabel);
+      if (formRecord) {
         isCopied = true;
       }
     }
   }
 
-  const finalRecord = expenseRecord || {
+  const finalRecord = formRecord || {
     rent_expense: 0.00,
     royalty_expense: 0.00,
     utilities_expense: 0.00,
@@ -1405,10 +1407,10 @@ function renderPlTab() {
   }
 
   const revenue = state.fee_tracker.reduce((sum, row) => sum + (row.months[activeMonth] || 0), 0);
-  const rent = finalRecord.rent_expense ? Number(finalRecord.rent_expense) : 0;
-  const royalty = finalRecord.royalty_expense ? Number(finalRecord.royalty_expense) : 0;
-  const utilities = finalRecord.utilities_expense ? Number(finalRecord.utilities_expense) : 0;
-  const misc = finalRecord.misc_expense ? Number(finalRecord.misc_expense) : 0;
+  const rent = Number(expenseRecord?.rent_expense || 0);
+  const royalty = Number(expenseRecord?.royalty_expense || 0);
+  const utilities = Number(expenseRecord?.utilities_expense || 0);
+  const misc = Number(expenseRecord?.misc_expense || 0);
   const totalExpenses = rent + royalty + utilities + misc;
   const netProfit = revenue - totalExpenses;
   const marginPercent = revenue > 0 ? (netProfit / revenue) * 100 : 0;
@@ -1552,13 +1554,12 @@ function renderFeeMonthControls(months) {
   const currentButton = qs("#feeCurrentMonths");
   if (!label || !historyButton || !futureButton || !currentButton) return;
   const current = state.settings.current_month || "May-26";
-  const currentIndex = currentMonthIndex();
   const firstVisibleIndex = state.months.indexOf(months[0]);
   const lastVisibleIndex = state.months.indexOf(months[months.length - 1]);
   label.textContent = months.length ? `Showing ${months[0]} to ${months[months.length - 1]} - Current: ${current}` : "No fee months available";
   historyButton.disabled = firstVisibleIndex <= 0;
   futureButton.disabled = lastVisibleIndex >= state.months.length - 1;
-  currentButton.disabled = feeMonthOffset === 0 || (firstVisibleIndex <= currentIndex && lastVisibleIndex >= currentIndex + FEE_FUTURE_MONTHS);
+  currentButton.disabled = feeMonthOffset === 0;
 }
 
 function renderFeeTracker() {
