@@ -552,6 +552,7 @@
           <label>Student Name<input name="student_name" required></label>
           <label>Parent / Guardian<input name="parent_guardian"></label>
           <label>Status<select name="status"><option>C</option><option>D</option></select></label>
+          <label>Enrol Date<input type="date" name="enrol_date"></label>
           <label hidden>Last Change<output id="studentLastStatusChange"></output></label>
           <div id="studentStatusScheduling" class="full" hidden>
             <label>Status effective date (<span id="studentStatusTimezone"></span>)<input type="date" name="status_effective_date"></label>
@@ -561,7 +562,6 @@
               <label><input type="checkbox" name="cancel_pending_status"> Cancel pending status change</label>
             </div>
           </div>
-          <label>Enrol Date<input type="date" name="enrol_date"></label>
           <label class="full">Subjects<div id="studentSubjectChoices" class="subject-choices"></div></label>
           <label>Rate Type<select name="rate_type"><option>R</option><option>EL</option></select></label>
           <label>STD Monthly Fee<input type="number" step="0.01" name="std_monthly_fee"></label>
@@ -879,7 +879,7 @@
   <div id="toast" role="status"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="student-navigation.js?v=20261030-workspace1"></script>
-  <script src="app.js?v=20261202-pad-review"></script>
+  <script src="app.js?v=20261202-pad-review-enrol-date"></script>
   <script src="vendor/zxing-library-0.21.3.min.js"></script>
   <script src="camera-scanner.js?v=20261029-camera1"></script>
   <script src="attendance-ui.js?v=20261029-camera1"></script>
