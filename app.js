@@ -1235,11 +1235,17 @@ function duplicateGroups() {
     .sort((a, b) => a[0].student_name.localeCompare(b[0].student_name));
 }
 
+function isRosterStatusChange(row) {
+  const previous = String(row.previous_status || "").toUpperCase();
+  const next = String(row.new_status || "").toUpperCase();
+  return (previous === "C" && next === "D") || (previous === "D" && next === "C");
+}
+
 function reportStatusChangeRows() {
   const selected = new Set(selectedReportMonths());
   return (state.status_changes || [])
     .filter((row) => selected.has(row.changed_month))
-    .filter((row) => String(row.previous_status || "").toUpperCase() === "C" && String(row.new_status || "").toUpperCase() === "D")
+    .filter(isRosterStatusChange)
     .sort((a, b) => String(b.changed_at || "").localeCompare(String(a.changed_at || "")));
 }
 
@@ -1252,12 +1258,14 @@ function renderReporting() {
   const active = rows.filter((row) => String(row.status || "").toUpperCase() === "C");
   const units = rows.reduce((sum, row) => sum + (row.subject_units || 0), 0);
   const monthlyFee = rows.reduce((sum, row) => sum + (row.std_monthly_fee || 0), 0);
-  const monthlyFeeDeduction = statusRows.reduce((sum, row) => sum + (row.std_monthly_fee || 0), 0);
+  const discontinued = statusRows.filter((row) => row.new_status.toUpperCase() === "D");
+  const monthlyFeeDeduction = discontinued.reduce((sum, row) => sum + (row.std_monthly_fee || 0), 0);
   qs("#enrolmentReportSummary").innerHTML = [
     `<div class="info-tile"><span>Selected Months</span><strong>${selected.length}</strong></div>`,
     `<div class="info-tile"><span>Enrolments</span><strong>${rows.length}</strong></div>`,
     `<div class="info-tile"><span>Current Students</span><strong>${active.length}</strong></div>`,
-    `<div class="info-tile"><span>C to D Changes</span><strong>${statusRows.length}</strong></div>`,
+    `<div class="info-tile"><span>C to D Changes</span><strong>${discontinued.length}</strong></div>`,
+    `<div class="info-tile"><span>D to C Changes</span><strong>${statusRows.length - discontinued.length}</strong></div>`,
     `<div class="info-tile"><span>Subject Units</span><strong>${number(units)}</strong></div>`,
     `<div class="info-tile"><span>Monthly Fee Added</span><strong>${money(monthlyFee)}</strong></div>`,
     `<div class="info-tile" style="border-color:#fda29b;background:#fef3f2"><span>Monthly Fee Deduction</span><strong style="color:#b42318">${money(monthlyFeeDeduction)}</strong></div>`,
@@ -1282,14 +1290,16 @@ function renderReporting() {
 
   renderTable(
     qs("#statusChangeReportTable"),
-    ["Month", "Changed Date", "#", "Student Name", "Parent / Guardian", "Status Change", "Subjects", "STD Fee", "Notes"],
+    ["Month", "Change Date (UTC)", "#", "Student Name", "Parent / Guardian", "Status Change", "Subjects", "STD Fee", "Notes"],
     statusRows.map((row) => [
       row.changed_month,
       String(row.changed_at || "").slice(0, 10),
       row.number || "",
       escapeHtml(row.student_name || ""),
       escapeHtml(row.parent_guardian || ""),
-      `<span class="status-badge inactive">${row.previous_status} to ${row.new_status}</span>`,
+      row.new_status.toUpperCase() === "D"
+        ? '<span class="status-badge inactive">Discontinued (C to D)</span>'
+        : '<span class="status-badge current">Continued (D to C)</span>',
       subjectText(row.subjects),
       money(row.std_monthly_fee),
       escapeHtml(row.notes || ""),
@@ -1671,6 +1681,16 @@ function renderRoster() {
     ? (id) => `<button class="small danger" data-review-delete="${id}">Review/Delete</button>`
     : () => "";
 
+  const lastStatusChangeDates = new Map();
+  for (const change of state.status_changes || []) {
+    if (!isRosterStatusChange(change)) continue;
+    const studentId = String(change.student_id);
+    const changeDate = String(change.changed_at || "").slice(0, 10);
+    if (changeDate > (lastStatusChangeDates.get(studentId) || "")) {
+      lastStatusChangeDates.set(studentId, changeDate);
+    }
+  }
+
   let filtered = state.students
     .filter((s) => {
       if (filter === "deleted") return Boolean(s.deleted_at);
@@ -1758,6 +1778,7 @@ function renderRoster() {
       s.payment_method || "",
       s.phone || "",
       s.email || "",
+      escapeHtml(lastStatusChangeDates.get(String(s.id)) || ""),
       s.last_modification || "",
       `<div class="row-actions"><button class="small" data-profile="${s.id}">Profile</button>${s.deleted_at && canDeleteStudentRecords() ? `<button class="small" data-restore-student="${s.id}">Restore</button>` : deleteAction(s.id)}</div>`,
     ];
@@ -1776,6 +1797,7 @@ function renderRoster() {
     "Pay Method",
     "Phone",
     "Email",
+    "Last Change (UTC)",
     "Last Modification",
     "Actions",
   ];

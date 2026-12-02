@@ -8,7 +8,7 @@ import csv
 import io
 import os
 from difflib import SequenceMatcher
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3537,6 +3537,8 @@ def get_status_changes(conn):
     changes = []
     for row in rows:
         item = rowdict(row)
+        if isinstance(row["changed_at"], datetime):
+            item["changed_at"] = row["changed_at"].astimezone(timezone.utc).isoformat()
         item["subjects"] = subjects_text(item.get("subjects"))
         item["std_monthly_fee"] = float(item.get("std_monthly_fee") or 0)
         changes.append(item)
@@ -3549,24 +3551,25 @@ def record_status_change(conn, student_id, old_status, new_status, notes=""):
     if old_value == new_value:
         return
     ensure_status_change_table(conn)
-    changed_month = current_month_label()
+    changed_at = datetime.now(timezone.utc)
+    changed_month = month_label(changed_at)
     branch_id = current_branch_id(conn)
     if PG_MODE:
         conn.execute(
             """
             INSERT INTO public.student_status_changes(
-                organization_id, branch_id, student_id, previous_status, new_status, changed_month, notes
-            ) VALUES (%s,%s,%s,%s,%s,%s,%s)
+                organization_id, branch_id, student_id, previous_status, new_status, changed_at, changed_month, notes
+            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
             """,
-            (current_org_id(conn), branch_id, student_id, old_value, new_value, changed_month, notes),
+            (current_org_id(conn), branch_id, student_id, old_value, new_value, changed_at, changed_month, notes),
         )
     else:
         conn.execute(
             """
-            INSERT INTO student_status_changes(branch_id, student_id, previous_status, new_status, changed_month, notes)
-            VALUES (?,?,?,?,?,?)
+            INSERT INTO student_status_changes(branch_id, student_id, previous_status, new_status, changed_at, changed_month, notes)
+            VALUES (?,?,?,?,?,?,?)
             """,
-            (branch_id, student_id, old_value, new_value, changed_month, notes),
+            (branch_id, student_id, old_value, new_value, changed_at.strftime("%Y-%m-%d %H:%M:%S.%f"), changed_month, notes),
         )
 
 
@@ -7305,13 +7308,21 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             student = normalize_student(self.read_json())
             with db() as conn:
+                if not PG_MODE:
+                    conn.execute("BEGIN IMMEDIATE")
                 branch_id = current_branch_id(conn)
                 if PG_MODE:
-                    old_student = conn.execute("SELECT * FROM public.students WHERE id=%s AND organization_id=%s AND branch_id=%s", (match.group(1), current_org_id(conn), branch_id)).fetchone()
+                    old_student = conn.execute(
+                        "SELECT * FROM public.students WHERE id=%s AND organization_id=%s AND branch_id=%s FOR UPDATE",
+                        (match.group(1), current_org_id(conn), branch_id),
+                    ).fetchone()
                     if old_student:
                         old_student = display_student(old_student)
                 else:
                     old_student = conn.execute("SELECT * FROM students WHERE id=? AND branch_id=?", (int(match.group(1)), branch_id)).fetchone()
+                if not old_student:
+                    self.send_json({"ok": False, "error": "Student was not found"}, 404)
+                    return
                 modification_note = student_modification_note(old_student, student)
                 old_status = row_get(old_student, "status", "")
                 if PG_MODE:
