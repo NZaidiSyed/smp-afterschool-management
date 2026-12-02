@@ -1509,14 +1509,6 @@ function parseYearFromMonthLabel(monthLabel) {
   return null;
 }
 
-function filteredFeeRows() {
-  const filter = qs("#feeStatusFilter").value;
-  const term = (qs("#feeSearch")?.value || "").toLowerCase();
-  return state.fee_tracker
-    .filter((row) => filter === "all" || row.status.toUpperCase() === "C")
-    .filter((row) => !term || JSON.stringify(row).toLowerCase().includes(term));
-}
-
 function currentMonthIndex() {
   const currentMonth = state.settings.current_month || "May-26";
   const index = state.months.indexOf(currentMonth);
@@ -1547,7 +1539,12 @@ function renderFeeMonthControls(months) {
 }
 
 function renderFeeTracker() {
-  const rows = filteredFeeRows();
+  const allStudents = qs("#feeStatusFilter").value === "all";
+  const statusRows = allStudents
+    ? state.fee_tracker
+    : state.fee_tracker.filter((row) => row.status.toUpperCase() === "C");
+  const term = (qs("#feeSearch")?.value || "").toLowerCase();
+  const rows = term ? statusRows.filter((row) => JSON.stringify(row).toLowerCase().includes(term)) : statusRows;
   const visibleMonths = feeVisibleMonths();
   renderFeeMonthControls(visibleMonths);
   const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Total Paid (All Months)", "Current Month Balance"];
@@ -1572,11 +1569,10 @@ function renderFeeTracker() {
     paymentMoney.format(totals.totalPaid),
     money(totals.balance),
   ];
-  const allTotals = feeTotals(state.fee_tracker);
-  if (rows.length !== state.fee_tracker.length) {
+  if (rows.length !== statusRows.length) {
     body.push(totalRow("Visible Students Subtotal", feeTotals(rows)));
   }
-  body.push(totalRow("All Students Total", allTotals));
+  body.push(totalRow(allStudents ? "All Students Total" : "Current Students Total", feeTotals(statusRows)));
   renderTable(qs("#feeTable"), headers, body, { footerLast: true });
   document.querySelectorAll(".payment-input").forEach((input) => {
     input.addEventListener("change", () => savePayment(input));
