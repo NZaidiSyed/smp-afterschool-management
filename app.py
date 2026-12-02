@@ -14,6 +14,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse, urlunparse, parse_qs
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 from attendance import Attendance, ensure_schema as ensure_attendance_schema
 from staff_scheduling import Scheduler, SchedulingError, ensure_schema as ensure_scheduler_schema
@@ -27,6 +28,7 @@ except ImportError:  # Local development can keep using SQLite without extra pac
 
 
 ROOT = Path(__file__).resolve().parent
+STATUS_SCHEDULE_ZONE = ZoneInfo("America/Winnipeg")
 DATA_DIR = Path(os.environ.get("SMP_DATA_DIR", ROOT))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 WORKBOOK = ROOT / "Kumon_Tracking_FINAL-1.xlsm"
@@ -1009,6 +1011,18 @@ def ensure_student_audit_tables(conn):
         )
         """
     )
+
+
+def ensure_pending_status_columns(conn):
+    columns = ("pending_status", "pending_status_date")
+    if PG_MODE:
+        for name in columns:
+            conn.execute(f"ALTER TABLE public.students ADD COLUMN IF NOT EXISTS {name} TEXT")
+    else:
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(students)")}
+        for name in columns:
+            if name not in existing:
+                conn.execute(f"ALTER TABLE students ADD COLUMN {name} TEXT")
 
 
 def record_audit(conn, action, entity_type, entity_id=None, summary="", before=None, after=None, actor_email="system"):
@@ -3390,7 +3404,8 @@ def get_students(conn, include_deleted=False):
             f"""
             SELECT id::text AS id, number, student_name, parent_guardian, status, enrol_date,
                    subjects, rate_type, std_monthly_fee, payment_method, phone, email, siblings,
-                   notes, last_modification, deleted_at, deleted_by, delete_reason, created_at, updated_at
+                   notes, last_modification, deleted_at, deleted_by, delete_reason, created_at, updated_at,
+                   pending_status, pending_status_date
             FROM public.students
             WHERE organization_id=%s AND branch_id=%s {deleted_filter}
             ORDER BY number, student_name
@@ -3545,13 +3560,13 @@ def get_status_changes(conn):
     return changes
 
 
-def record_status_change(conn, student_id, old_status, new_status, notes=""):
+def record_status_change(conn, student_id, old_status, new_status, notes="", *, changed_at=None):
     old_value = str(old_status or "").strip().upper()[:1]
     new_value = str(new_status or "").strip().upper()[:1]
     if old_value == new_value:
         return
     ensure_status_change_table(conn)
-    changed_at = datetime.now(timezone.utc)
+    changed_at = changed_at or datetime.now(timezone.utc)
     changed_month = month_label(changed_at)
     branch_id = current_branch_id(conn)
     if PG_MODE:
@@ -3571,6 +3586,58 @@ def record_status_change(conn, student_id, old_status, new_status, notes=""):
             """,
             (branch_id, student_id, old_value, new_value, changed_at.strftime("%Y-%m-%d %H:%M:%S.%f"), changed_month, notes),
         )
+
+
+def status_change_plan(payload, old_student, new_status):
+    old_status = row_get(old_student, "status", "").strip().upper()
+    pending = (row_get(old_student, "pending_status", None), row_get(old_student, "pending_status_date", None))
+    effective = payload.get("status_effective_date")
+    cancel = payload.get("cancel_pending_status") in (True, "on")
+    if not effective:
+        return new_status, (None, None) if cancel or new_status != old_status else pending
+    if cancel or (old_status, new_status) not in {("C", "D"), ("D", "C")}:
+        raise ValueError("Choose a different status and an effective date, or cancel the pending change.")
+    try:
+        effective_date = date.fromisoformat(str(effective))
+    except ValueError:
+        raise ValueError("Enter a valid status effective date.") from None
+    today = datetime.now(STATUS_SCHEDULE_ZONE).date()
+    if effective_date < today:
+        raise ValueError("Choose today or a future status effective date.")
+    if effective_date == today:
+        return new_status, (None, None)
+    return old_status, (new_status, effective_date.isoformat())
+
+
+def apply_due_status_changes():
+    today = datetime.now(STATUS_SCHEDULE_ZONE).date().isoformat()
+    with db() as conn:
+        if not PG_MODE:
+            conn.execute("BEGIN IMMEDIATE")
+        table = "public.students" if PG_MODE else "students"
+        lock = "FOR UPDATE" if PG_MODE else ""
+        branch_id = current_branch_id(conn)
+        rows = execute(conn, f"""
+            SELECT id, status, pending_status, pending_status_date
+            FROM {table}
+            WHERE branch_id=? AND deleted_at IS NULL AND pending_status_date<=?
+            ORDER BY id {lock}
+        """, (branch_id, today)).fetchall()
+        for student in rows:
+            effective = student["pending_status_date"]
+            status = student["pending_status"]
+            if (str(student["status"]).strip().upper(), status) in {("C", "D"), ("D", "C")}:
+                note = f"{effective}: Scheduled status change"
+                effective_at = datetime.fromisoformat(effective).replace(tzinfo=STATUS_SCHEDULE_ZONE)
+                record_status_change(conn, student["id"], student["status"], status, note,
+                                     changed_at=effective_at.astimezone(timezone.utc))
+                execute(conn, f"""
+                    UPDATE {table} SET status=?, last_modification=?, updated_at=CURRENT_TIMESTAMP
+                    WHERE id=?
+                """, (status, note, student["id"]))
+            execute(conn, f"UPDATE {table} SET pending_status=NULL, pending_status_date=NULL WHERE id=?",
+                    (student["id"],))
+        conn.commit()
 
 
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"]
@@ -4117,9 +4184,10 @@ def attendance_store(conn, actor="system"):
 
 
 def attendance_maintenance(stop):
-    """Reconcile missed lessons/checkouts even when no dashboard is open."""
+    """Apply due status changes and reconcile attendance without an open dashboard."""
     while not stop.is_set():
         try:
+            apply_due_status_changes()
             with db() as conn:
                 if not PG_MODE:
                     conn.execute("BEGIN IMMEDIATE")
@@ -7306,7 +7374,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             if not self.require_permission("manage_students"):
                 return
-            student = normalize_student(self.read_json())
+            payload = self.read_json()
+            student = normalize_student(payload)
             with db() as conn:
                 if not PG_MODE:
                     conn.execute("BEGIN IMMEDIATE")
@@ -7323,6 +7392,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if not old_student:
                     self.send_json({"ok": False, "error": "Student was not found"}, 404)
                     return
+                student["status"], pending = status_change_plan(payload, old_student, student["status"])
+                student["pending_status"], student["pending_status_date"] = pending
                 modification_note = student_modification_note(old_student, student)
                 old_status = row_get(old_student, "status", "")
                 if PG_MODE:
@@ -7331,7 +7402,8 @@ class Handler(SimpleHTTPRequestHandler):
                         UPDATE public.students SET
                             student_name=%s, parent_guardian=%s, status=%s, enrol_date=NULLIF(%s,'')::date,
                             subjects=%s, rate_type=%s, std_monthly_fee=%s, payment_method=%s, phone=%s,
-                            email=%s, siblings=%s, notes=%s, last_modification=%s, updated_at=now()
+                            email=%s, siblings=%s, notes=%s, last_modification=%s, updated_at=now(),
+                            pending_status=%s, pending_status_date=%s
                         WHERE id=%s AND organization_id=%s AND branch_id=%s
                         """,
                         (
@@ -7348,6 +7420,7 @@ class Handler(SimpleHTTPRequestHandler):
                             student["siblings"],
                             student["notes"],
                             modification_note,
+                            *pending,
                             match.group(1),
                             current_org_id(conn),
                             branch_id,
@@ -7371,7 +7444,7 @@ class Handler(SimpleHTTPRequestHandler):
                         UPDATE students SET
                             student_name=?, parent_guardian=?, status=?, enrol_date=?, subjects=?, rate_type=?,
                             std_monthly_fee=?, payment_method=?, phone=?, email=?, siblings=?, notes=?, last_modification=?,
-                            updated_at=CURRENT_TIMESTAMP
+                            updated_at=CURRENT_TIMESTAMP, pending_status=?, pending_status_date=?
                         WHERE id=? AND branch_id=?
                         """,
                         (
@@ -7388,6 +7461,7 @@ class Handler(SimpleHTTPRequestHandler):
                             student["siblings"],
                             student["notes"],
                             modification_note,
+                            *pending,
                             int(match.group(1)),
                             branch_id,
                         ),
@@ -7616,10 +7690,12 @@ if __name__ == "__main__":
             ensure_staff_tables(conn)
         ensure_meta_defaults()
     with db() as conn:
+        ensure_pending_status_columns(conn)
         ensure_attendance_schema(conn, PG_MODE)
         if scheduling_enabled():
             ensure_scheduler_schema(conn, PG_MODE)
         conn.commit()
+    apply_due_status_changes()
     import threading
     attendance_stop = threading.Event()
     threading.Thread(target=attendance_maintenance, args=(attendance_stop,), daemon=True).start()
