@@ -180,7 +180,7 @@
       <div class="section-title page-title">
         <div>
           <h2>Executive Dashboard</h2>
-          <span>Select a month to view collections and enrolment history.</span>
+          <span>Select a month to view its dashboard.</span>
         </div>
         <select id="dashboardMonth" class="compact-select" aria-label="Dashboard month"></select>
       </div>
@@ -211,8 +211,8 @@
         </section>
         <section class="surface">
           <div class="section-title">
-            <h2>Current Month Follow-Up</h2>
-            <span>Unpaid after the 5th</span>
+            <h2>Payment Follow-Up</h2>
+            <span id="dashboardFollowUpMonth"></span>
           </div>
           <div id="unpaidList" class="unpaid-list"></div>
         </section>
@@ -875,7 +875,7 @@
   <div id="toast" role="status"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="student-navigation.js?v=20261030-workspace1"></script>
-  <script src="app.js?v=20261202-month-records"></script>
+  <script src="app.js?v=20261202-dashboard-totals"></script>
   <script src="vendor/zxing-library-0.21.3.min.js"></script>
   <script src="camera-scanner.js?v=20261029-camera1"></script>
   <script src="attendance-ui.js?v=20261029-camera1"></script>

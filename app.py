@@ -7,6 +7,7 @@ import zipfile
 import csv
 import io
 import os
+from collections import Counter
 from difflib import SequenceMatcher
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -4036,8 +4037,22 @@ def fee_tracker(conn):
 
 def dashboard(conn, current_month="May-26"):
     rows = fee_tracker(conn)
-    active = [row for row in rows if row["status"].upper() == "C" and row["subjects"]]
-    discontinued = [row for row in rows if row["status"].upper() == "D"]
+    month_start = month_to_date(current_month).date()
+    next_month = add_months(month_start, 1)
+    today = datetime.now(centre_timezone(conn, current_branch_id(conn))).date()
+    as_of = min(today, next_month - timedelta(days=1)).isoformat()
+    statuses = {str(row["id"]): row["status"].strip().upper() for row in rows}
+    # History is newest first. Undo transitions after the reporting date.
+    for change in get_status_changes(conn):
+        change_date = change["change_date"] or str(change["changed_at"])[:10]
+        if change_date > as_of:
+            statuses[str(change["student_id"])] = change["previous_status"]
+    enrolled = [row for row in rows if not row["enrol_date"] or str(row["enrol_date"])[:10] <= as_of]
+    active = [row for row in enrolled if statuses[str(row["id"])] == "C"]
+    discontinued = [row for row in enrolled if statuses[str(row["id"])] == "D"]
+    active_ids = {str(row["id"]) for row in active}
+    names = Counter(" ".join(row["student_name"].lower().split()) for row in active if row["student_name"].strip())
+    follow_up_due = today >= month_start + timedelta(days=5)
     last_13 = recent_months(current_month, 13)
     monthly_totals = []
     for month in last_13:
@@ -4049,7 +4064,12 @@ def dashboard(conn, current_month="May-26"):
         count = sum(1 for row in rows if str(row.get("enrol_date", "")).startswith(month_key))
         enrolment_totals.append({"month": month, "count": count})
     by_method = {}
-    for row in active:
+    unpaid = []
+    for row in rows:
+        collected = row["months"].get(current_month, 0)
+        is_active = str(row["id"]) in active_ids
+        if not is_active and not collected:
+            continue
         method = payment_method_label(row["payment_method"])
         if method not in by_method:
             by_method[method] = {
@@ -4058,10 +4078,20 @@ def dashboard(conn, current_month="May-26"):
                 "collected_revenue": 0,
                 "outstanding_balance": 0,
             }
-        by_method[method]["student_count"] += 1
-        by_method[method]["expected_revenue"] += float(row["std_monthly_fee"] or 0)
-        by_method[method]["collected_revenue"] += float(row["months"].get(current_month, 0) or 0)
-        by_method[method]["outstanding_balance"] += float(row.get("balance") or 0)
+        mix = by_method[method]
+        mix["collected_revenue"] += collected
+        if is_active:
+            fee = float(row["std_monthly_fee"] or 0)
+            mix["student_count"] += 1
+            mix["expected_revenue"] += fee
+            if follow_up_due and fee > 0 and collected <= 0:
+                mix["outstanding_balance"] += fee
+                unpaid.append({
+                    "student_name": row["student_name"],
+                    "parent_guardian": row["parent_guardian"],
+                    "subjects": row["subjects"],
+                    "balance": fee,
+                })
     subject_breakdown = {}
     for row in active:
         for subject in subject_list(row["subjects"]):
@@ -4077,7 +4107,9 @@ def dashboard(conn, current_month="May-26"):
         "both_subjects": sum(1 for row in active if row["subjects"].lower() == "both" or len(subject_list(row["subjects"])) > 1),
         "total_enrolment": sum(subject_units(row["subjects"]) for row in active),
         "subject_breakdown": subject_breakdown,
-        "outstanding_balance": sum(row["balance"] for row in rows),
+        "outstanding_balance": sum(row["balance"] for row in unpaid),
+        "unpaid": unpaid,
+        "active_duplicate_count": sum(count for count in names.values() if count > 1),
         "by_payment_method": by_method,
         "monthly_totals": monthly_totals,
         "enrolment_totals": enrolment_totals,

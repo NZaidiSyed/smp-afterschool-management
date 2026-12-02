@@ -1135,13 +1135,11 @@ function isActiveDuplicateName(row) {
 
 function renderDashboard() {
   const d = state.dashboard;
-  const rows = activeRows();
   const selectedMonth = d.current_month || state.settings.current_month || "May-26";
-  const currentMonth = state.settings.current_month || "May-26";
   const selectedRevenue = (d.monthly_totals || []).find(({month}) => month === selectedMonth)?.total || 0;
-  const currentUnpaid = rows.filter((row) => isCurrentMonthOverdue(row));
-  const currentUnpaidTotal = currentUnpaid.reduce((sum, row) => sum + (row.balance || row.std_monthly_fee || 0), 0);
-  const duplicateActiveCount = (state.students || []).filter((row) => isActiveDuplicateName(row)).length;
+  const unpaid = d.unpaid || [];
+  const duplicateActiveCount = d.active_duplicate_count || 0;
+  qs("#dashboardFollowUpMonth").textContent = selectedMonth;
   const subjectMetrics = Object.entries(d.subject_breakdown || {}).slice(0, 4).map(([subject, count]) => metric(`${subject} Students`, count));
   qs("#metrics").innerHTML = [
     metric("Active Students", d.active_students, "accent"),
@@ -1150,8 +1148,8 @@ function renderDashboard() {
     metric("Annual Projected Revenue", money(d.annual_projected_revenue)),
     metric("Total Enrolment Units", d.total_enrolment),
     ...subjectMetrics,
-    metric(`Unpaid - ${currentMonth}`, currentUnpaid.length, currentUnpaid.length ? "warning" : "success"),
-    metric("Current Month Outstanding", money(currentUnpaidTotal), currentUnpaid.length ? "warning" : "success"),
+    metric(`Unpaid - ${selectedMonth}`, unpaid.length, unpaid.length ? "warning" : "success"),
+    metric(`Outstanding - ${selectedMonth}`, money(d.outstanding_balance), unpaid.length ? "warning" : "success"),
     metric("Active Student/Parent Duplicates", duplicateActiveCount, duplicateActiveCount ? "warning" : "success"),
   ].join("");
 
@@ -1169,53 +1167,36 @@ function renderDashboard() {
     return `<div class="bar" style="height:${h}px" title="${m.month}: ${money(m.total)}"><strong>${money(m.total)}</strong><span>${m.month}</span></div>`;
   }).join("");
 
-  const byMethod = {};
-  const historical = selectedMonth !== currentMonth;
   qs("#dashboardPaymentMonth").textContent = selectedMonth;
-  for (const row of historical ? state.fee_tracker : rows) {
-    const collected = row.months[selectedMonth] || 0;
-    if (historical && !collected) continue;
-    const method = paymentMethodLabel(row.payment_method);
-    if (!byMethod[method]) {
-      byMethod[method] = { studentCount: 0, expectedRevenue: 0, collectedRevenue: 0, outstandingBalance: 0 };
-    }
-    byMethod[method].studentCount += 1;
-    byMethod[method].expectedRevenue += row.std_monthly_fee || 0;
-    byMethod[method].collectedRevenue += collected;
-    byMethod[method].outstandingBalance += row.balance || 0;
-  }
-  const entries = Object.entries(byMethod).sort((a, b) => b[1].expectedRevenue - a[1].expectedRevenue);
+  const entries = Object.entries(d.by_payment_method || {}).sort((a, b) => b[1].expected_revenue - a[1].expected_revenue);
   qs("#paymentMix").innerHTML = entries.map(([method, value]) => {
-    if (historical) {
-      return `<div class="mix-item"><strong>${escapeHtml(method)}</strong> · Collected ${money(value.collectedRevenue)}</div>`;
-    }
-    const collectionPct = value.expectedRevenue > 0 ? Math.min(100, Math.round((value.collectedRevenue / value.expectedRevenue) * 100)) : 0;
+    const collectionPct = value.expected_revenue > 0 ? Math.min(100, Math.round((value.collected_revenue / value.expected_revenue) * 100)) : 0;
     return `
     <div class="mix-item payment-mix-detail">
       <div class="mix-heading">
         <strong>${escapeHtml(method)}</strong>
-        <span>${number(value.studentCount)} students</span>
+        <span>${number(value.student_count)} students</span>
       </div>
       <div class="mix-stats">
-        <span>Expected <strong>${money(value.expectedRevenue)}</strong></span>
-        <span>Collected <strong>${money(value.collectedRevenue)}</strong></span>
+        <span>Expected <strong>${money(value.expected_revenue)}</strong></span>
+        <span>Collected <strong>${money(value.collected_revenue)}</strong></span>
       </div>
       <div class="mix-track" title="${collectionPct}% collected"><div class="mix-fill" style="width:${collectionPct}%"></div></div>
-      <small>Current outstanding ${money(value.outstandingBalance)}</small>
+      <small>Outstanding ${money(value.outstanding_balance)}</small>
     </div>
   `;
   }).join("");
 
-  qs("#unpaidList").innerHTML = currentUnpaid.length
-    ? currentUnpaid
+  qs("#unpaidList").innerHTML = unpaid.length
+    ? unpaid
         .map((row) => `
           <div class="unpaid-item">
-            <strong>${row.student_name}</strong>
-            <span>${row.parent_guardian || "No guardian"} - ${subjectText(row.subjects)} - Outstanding ${money(row.balance || row.std_monthly_fee)}</span>
+            <strong>${escapeHtml(row.student_name)}</strong>
+            <span>${escapeHtml(row.parent_guardian || "No guardian")} - ${escapeHtml(subjectText(row.subjects))} - Outstanding ${money(row.balance)}</span>
           </div>
         `)
         .join("")
-    : `<div class="empty-state">No current-month unpaid students after the 5th.</div>`;
+    : `<div class="empty-state">No overdue students for the selected month.</div>`;
 }
 
 function monthLabelFromDate(value) {
