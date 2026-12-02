@@ -34,6 +34,40 @@ with app.db() as conn:
         )
 PY
 
+
+python - <<'PYTHON'
+from datetime import date, timedelta
+
+import app
+
+with app.db() as conn:
+    names = {row["student_name"] for row in app.get_students(conn, include_deleted=True)}
+    month_start = date.today().replace(day=1)
+    current_month = app.month_label(month_start)
+    previous_month = app.month_label(app.add_months(month_start, -1))
+    for number in [*range(1, 38), *range(41, 51)]:
+        name = f"UAT Student {number:02d}"
+        if name in names:
+            continue
+        current = number < 41
+        fee = 240 if number % 3 == 0 else 125
+        student = app.normalize_student({
+            "student_name": name,
+            "parent_guardian": f"UAT Guardian {(number + 1) // 2:02d}",
+            "status": "C" if current else "D",
+            "enrol_date": (month_start - timedelta(days=45)).isoformat(),
+            "subjects": "Math, Reading" if number % 3 == 0 else "Math",
+            "std_monthly_fee": fee,
+            "payment_method": ("PAD", "Credit Card", "Cash")[number % 3],
+        })
+        student_id = app.insert_student_record(conn, student, app.next_student_number(conn), "uat-fixture")
+        if previous_month in app.MONTHS:
+            app.update_payment_amount(conn, student_id, previous_month, fee, "uat-fixture", "uat-fixture")
+        if current and number % 6 < 3 and current_month in app.MONTHS:
+            app.update_payment_amount(conn, student_id, current_month, fee, "uat-fixture", "uat-fixture")
+print("Prepared synthetic Fee Tracker students and PAD review examples.", flush=True)
+PYTHON
+
 # Serve browser assets from a directory that excludes repository and data files.
 web_root="$(mktemp -d)"
 cp index.html staffbase.html staff-scheduler.html manifest.json styles.css staff-scheduler.css \
