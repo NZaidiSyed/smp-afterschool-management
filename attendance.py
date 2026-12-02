@@ -6,6 +6,7 @@ from datetime import datetime, date, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 UTC = timezone.utc
+DEFAULT_CENTRE_TIMEZONE = "America/Edmonton"
 WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 
 
@@ -90,7 +91,7 @@ class Attendance:
         self.actor, self.now = actor, now or utcnow()
         self.by_id = {str(s['id']): s for s in students}
         self.q('INSERT INTO attendance_config(scope,timezone,started_on,materialized_on) VALUES (?,?,?,?) ON CONFLICT(scope) DO NOTHING',
-               (scope, 'America/Edmonton', self.now.astimezone(ZoneInfo('America/Edmonton')).date().isoformat(), ''))
+               (scope, DEFAULT_CENTRE_TIMEZONE, self.now.astimezone(ZoneInfo(DEFAULT_CENTRE_TIMEZONE)).date().isoformat(), ''))
         # Serializes all attendance changes in a branch, including scan retries and reconciliation.
         suffix = ' FOR UPDATE' if pg else ''
         self.config = dict(self.q('SELECT * FROM attendance_config WHERE scope=?' + suffix, (scope,)).fetchone())

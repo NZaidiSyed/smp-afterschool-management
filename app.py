@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 from attendance import Attendance, ensure_schema as ensure_attendance_schema
+from attendance import DEFAULT_CENTRE_TIMEZONE
 from staff_scheduling import Scheduler, SchedulingError, ensure_schema as ensure_scheduler_schema
 
 try:
@@ -28,7 +29,6 @@ except ImportError:  # Local development can keep using SQLite without extra pac
 
 
 ROOT = Path(__file__).resolve().parent
-STATUS_SCHEDULE_ZONE = ZoneInfo("America/Winnipeg")
 DATA_DIR = Path(os.environ.get("SMP_DATA_DIR", ROOT))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 WORKBOOK = ROOT / "Kumon_Tracking_FINAL-1.xlsm"
@@ -1023,6 +1023,11 @@ def ensure_pending_status_columns(conn):
         for name in columns:
             if name not in existing:
                 conn.execute(f"ALTER TABLE students ADD COLUMN {name} TEXT")
+    ensure_status_change_table(conn)
+    if PG_MODE:
+        conn.execute("ALTER TABLE public.student_status_changes ADD COLUMN IF NOT EXISTS change_date TEXT")
+    elif "change_date" not in {row["name"] for row in conn.execute("PRAGMA table_info(student_status_changes)")}:
+        conn.execute("ALTER TABLE student_status_changes ADD COLUMN change_date TEXT")
 
 
 def record_audit(conn, action, entity_type, entity_id=None, summary="", before=None, after=None, actor_email="system"):
@@ -3527,7 +3532,7 @@ def get_status_changes(conn):
         rows = conn.execute(
             """
             SELECT c.id::text AS id, c.student_id::text AS student_id, c.previous_status,
-                   c.new_status, c.changed_at, c.changed_month, c.notes,
+                   c.new_status, c.changed_at, c.changed_month, c.change_date, c.notes,
                    s.number, s.student_name, s.parent_guardian, s.subjects, s.std_monthly_fee
             FROM public.student_status_changes c
             JOIN public.students s ON s.id=c.student_id AND s.organization_id=c.organization_id AND s.branch_id=c.branch_id
@@ -3540,7 +3545,7 @@ def get_status_changes(conn):
         rows = conn.execute(
             """
             SELECT c.id, c.student_id, c.previous_status, c.new_status, c.changed_at,
-                   c.changed_month, c.notes, s.number, s.student_name, s.parent_guardian,
+                   c.changed_month, c.change_date, c.notes, s.number, s.student_name, s.parent_guardian,
                    s.subjects, s.std_monthly_fee
             FROM student_status_changes c
             JOIN students s ON s.id=c.student_id AND s.branch_id=c.branch_id
@@ -3560,35 +3565,36 @@ def get_status_changes(conn):
     return changes
 
 
-def record_status_change(conn, student_id, old_status, new_status, notes="", *, changed_at=None):
+def record_status_change(conn, student_id, old_status, new_status, notes="", *, changed_at=None, change_date=None):
     old_value = str(old_status or "").strip().upper()[:1]
     new_value = str(new_status or "").strip().upper()[:1]
     if old_value == new_value:
         return
     ensure_status_change_table(conn)
     changed_at = changed_at or datetime.now(timezone.utc)
-    changed_month = month_label(changed_at)
     branch_id = current_branch_id(conn)
+    change_date = change_date or changed_at.astimezone(centre_timezone(conn, branch_id)).date()
+    changed_month = month_label(change_date)
     if PG_MODE:
         conn.execute(
             """
             INSERT INTO public.student_status_changes(
-                organization_id, branch_id, student_id, previous_status, new_status, changed_at, changed_month, notes
-            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                organization_id, branch_id, student_id, previous_status, new_status, changed_at, changed_month, change_date, notes
+            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
             """,
-            (current_org_id(conn), branch_id, student_id, old_value, new_value, changed_at, changed_month, notes),
+            (current_org_id(conn), branch_id, student_id, old_value, new_value, changed_at, changed_month, change_date.isoformat(), notes),
         )
     else:
         conn.execute(
             """
-            INSERT INTO student_status_changes(branch_id, student_id, previous_status, new_status, changed_at, changed_month, notes)
-            VALUES (?,?,?,?,?,?,?)
+            INSERT INTO student_status_changes(branch_id, student_id, previous_status, new_status, changed_at, changed_month, change_date, notes)
+            VALUES (?,?,?,?,?,?,?,?)
             """,
-            (branch_id, student_id, old_value, new_value, changed_at.strftime("%Y-%m-%d %H:%M:%S.%f"), changed_month, notes),
+            (branch_id, student_id, old_value, new_value, changed_at.strftime("%Y-%m-%d %H:%M:%S.%f"), changed_month, change_date.isoformat(), notes),
         )
 
 
-def status_change_plan(payload, old_student, new_status):
+def status_change_plan(payload, old_student, new_status, today):
     old_status = row_get(old_student, "status", "").strip().upper()
     pending = (row_get(old_student, "pending_status", None), row_get(old_student, "pending_status_date", None))
     effective = payload.get("status_effective_date")
@@ -3601,7 +3607,6 @@ def status_change_plan(payload, old_student, new_status):
         effective_date = date.fromisoformat(str(effective))
     except ValueError:
         raise ValueError("Enter a valid status effective date.") from None
-    today = datetime.now(STATUS_SCHEDULE_ZONE).date()
     if effective_date < today:
         raise ValueError("Choose today or a future status effective date.")
     if effective_date == today:
@@ -3610,13 +3615,14 @@ def status_change_plan(payload, old_student, new_status):
 
 
 def apply_due_status_changes():
-    today = datetime.now(STATUS_SCHEDULE_ZONE).date().isoformat()
     with db() as conn:
         if not PG_MODE:
             conn.execute("BEGIN IMMEDIATE")
         table = "public.students" if PG_MODE else "students"
         lock = "FOR UPDATE" if PG_MODE else ""
         branch_id = current_branch_id(conn)
+        zone = centre_timezone(conn, branch_id)
+        today = datetime.now(zone).date().isoformat()
         rows = execute(conn, f"""
             SELECT id, status, pending_status, pending_status_date
             FROM {table}
@@ -3628,9 +3634,10 @@ def apply_due_status_changes():
             status = student["pending_status"]
             if (str(student["status"]).strip().upper(), status) in {("C", "D"), ("D", "C")}:
                 note = f"{effective}: Scheduled status change"
-                effective_at = datetime.fromisoformat(effective).replace(tzinfo=STATUS_SCHEDULE_ZONE)
+                effective_at = datetime.fromisoformat(effective).replace(tzinfo=zone)
                 record_status_change(conn, student["id"], student["status"], status, note,
-                                     changed_at=effective_at.astimezone(timezone.utc))
+                                     changed_at=effective_at.astimezone(timezone.utc),
+                                     change_date=date.fromisoformat(effective))
                 execute(conn, f"""
                     UPDATE {table} SET status=?, last_modification=?, updated_at=CURRENT_TIMESTAMP
                     WHERE id=?
@@ -4175,11 +4182,21 @@ def insert_student_record(conn, student, number, actor_email="system"):
     return cur.lastrowid
 
 
+def attendance_scope(conn, branch_id):
+    return f"{current_org_id(conn) or 'local'}:{branch_id}"
+
+
+def centre_timezone(conn, branch_id):
+    row = execute(conn, "SELECT timezone FROM attendance_config WHERE scope=?",
+                  (attendance_scope(conn, branch_id),)).fetchone()
+    return ZoneInfo(row["timezone"] if row else DEFAULT_CENTRE_TIMEZONE)
+
+
 def attendance_store(conn, actor="system"):
     branch = current_branch_id(conn)
     if branch is None:
         raise ValueError("Set up a centre branch before using attendance")
-    scope = f"{current_org_id(conn) or 'local'}:{branch}"
+    scope = attendance_scope(conn, branch)
     return Attendance(conn, scope, get_students(conn), PG_MODE, actor)
 
 
@@ -4996,6 +5013,7 @@ class Handler(SimpleHTTPRequestHandler):
                             "reconciliation": reconciliation_summary(conn),
                             "payer_aliases": payer_aliases,
                             "status_changes": get_status_changes(conn),
+                            "centre_timezone": centre_timezone(conn, current_branch_id(conn)).key,
                             "audit_logs": get_audit_logs(conn),
                             "expenses": expenses,
                             "can_access_staff": can_access_staff,
@@ -7392,7 +7410,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if not old_student:
                     self.send_json({"ok": False, "error": "Student was not found"}, 404)
                     return
-                student["status"], pending = status_change_plan(payload, old_student, student["status"])
+                today = datetime.now(centre_timezone(conn, branch_id)).date()
+                student["status"], pending = status_change_plan(payload, old_student, student["status"], today)
                 student["pending_status"], student["pending_status_date"] = pending
                 modification_note = student_modification_note(old_student, student)
                 old_status = row_get(old_student, "status", "")

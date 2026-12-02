@@ -548,9 +548,9 @@
           <label>Student Name<input name="student_name" required></label>
           <label>Parent / Guardian<input name="parent_guardian"></label>
           <label>Status<select name="status"><option>C</option><option>D</option></select></label>
-          <label hidden>Last Change (UTC)<output id="studentLastStatusChange"></output></label>
+          <label hidden>Last Change<output id="studentLastStatusChange"></output></label>
           <div id="studentStatusScheduling" class="full" hidden>
-            <label>Status effective date (Winnipeg)<input type="date" name="status_effective_date"></label>
+            <label>Status effective date (<span id="studentStatusTimezone"></span>)<input type="date" name="status_effective_date"></label>
             <p class="muted-note">Leave the date blank to apply a new status immediately.</p>
             <div id="studentPendingStatus" hidden>
               <p id="studentPendingStatusDescription"></p>
@@ -875,7 +875,7 @@
   <div id="toast" role="status"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="student-navigation.js?v=20261030-workspace1"></script>
-  <script src="app.js?v=20261202-status-scheduling"></script>
+  <script src="app.js?v=20261202-centre-status-scheduling"></script>
   <script src="vendor/zxing-library-0.21.3.min.js"></script>
   <script src="camera-scanner.js?v=20261029-camera1"></script>
   <script src="attendance-ui.js?v=20261029-camera1"></script>

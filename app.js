@@ -1293,10 +1293,10 @@ function renderReporting() {
 
   renderTable(
     qs("#statusChangeReportTable"),
-    ["Month", "Change Date (UTC)", "#", "Student Name", "Parent / Guardian", "Status Change", "Subjects", "STD Fee", "Notes"],
+    ["Month", "Change Date", "#", "Student Name", "Parent / Guardian", "Status Change", "Subjects", "STD Fee", "Notes"],
     statusRows.map((row) => [
       row.changed_month,
-      String(row.changed_at || "").slice(0, 10),
+      row.change_date || String(row.changed_at || "").slice(0, 10),
       row.number || "",
       escapeHtml(row.student_name || ""),
       escapeHtml(row.parent_guardian || ""),
@@ -1682,7 +1682,7 @@ function rosterStatusChangeDates() {
   for (const change of state.status_changes || []) {
     if (!isRosterStatusChange(change)) continue;
     const studentId = String(change.student_id);
-    const changeDate = String(change.changed_at || "").slice(0, 10);
+    const changeDate = change.change_date || String(change.changed_at || "").slice(0, 10);
     if (changeDate > (lastStatusChangeDates.get(studentId) || "")) {
       lastStatusChangeDates.set(studentId, changeDate);
     }
@@ -1797,7 +1797,7 @@ function renderRoster() {
     "Parent / Guardian",
     sortHeader("rate_type", "Rate Type"),
     sortHeader("status", "Status"),
-    "Last Change (UTC)",
+    "Last Change",
     sortHeader("enrol_date", "Enrol Date"),
     sortHeader("subjects", "Subjects"),
     "Weekly Schedule",
@@ -3275,6 +3275,7 @@ function editStudent(id) {
   lastChange.textContent = rosterStatusChangeDates().get(String(student.id)) || "No recorded status change";
   lastChange.parentElement.hidden = false;
   qs("#studentStatusScheduling").hidden = false;
+  qs("#studentStatusTimezone").textContent = state.centre_timezone || "centre local time";
   qs("#studentPendingStatus").hidden = !student.pending_status_date;
   qs("#studentPendingStatusDescription").textContent = student.pending_status_date
     ? `Pending status change: ${student.status} → ${student.pending_status} on ${student.pending_status_date}`
