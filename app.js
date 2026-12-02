@@ -134,6 +134,9 @@ async function api(path, options = {}) {
 }
 
 async function initAuth() {
+  if (window.location.protocol === "file:") {
+    throw new Error("Start the SMP server, then open http://127.0.0.1:8771 in your browser.");
+  }
   const res = await fetch("/api/config", { headers: { "Content-Type": "application/json" } });
   const text = await res.text();
   try {
@@ -1290,10 +1293,10 @@ function renderReporting() {
 
   renderTable(
     qs("#statusChangeReportTable"),
-    ["Month", "Change Date (UTC)", "#", "Student Name", "Parent / Guardian", "Status Change", "Subjects", "STD Fee", "Notes"],
+    ["Month", "Change Date", "#", "Student Name", "Parent / Guardian", "Status Change", "Subjects", "STD Fee", "Notes"],
     statusRows.map((row) => [
       row.changed_month,
-      String(row.changed_at || "").slice(0, 10),
+      row.change_date || String(row.changed_at || "").slice(0, 10),
       row.number || "",
       escapeHtml(row.student_name || ""),
       escapeHtml(row.parent_guardian || ""),
@@ -1674,22 +1677,26 @@ function toggleRosterSort(field) {
 }
 window.toggleRosterSort = toggleRosterSort;
 
+function rosterStatusChangeDates() {
+  const lastStatusChangeDates = new Map();
+  for (const change of state.status_changes || []) {
+    if (!isRosterStatusChange(change)) continue;
+    const studentId = String(change.student_id);
+    const changeDate = change.change_date || String(change.changed_at || "").slice(0, 10);
+    if (changeDate > (lastStatusChangeDates.get(studentId) || "")) {
+      lastStatusChangeDates.set(studentId, changeDate);
+    }
+  }
+  return lastStatusChangeDates;
+}
+
 function renderRoster() {
   const term = qs("#search").value.toLowerCase();
   const filter = qs("#rosterStatusFilter").value;
   const deleteAction = canDeleteStudentRecords()
     ? (id) => `<button class="small danger" data-review-delete="${id}">Review/Delete</button>`
     : () => "";
-
-  const lastStatusChangeDates = new Map();
-  for (const change of state.status_changes || []) {
-    if (!isRosterStatusChange(change)) continue;
-    const studentId = String(change.student_id);
-    const changeDate = String(change.changed_at || "").slice(0, 10);
-    if (changeDate > (lastStatusChangeDates.get(studentId) || "")) {
-      lastStatusChangeDates.set(studentId, changeDate);
-    }
-  }
+  const lastStatusChangeDates = rosterStatusChangeDates();
 
   let filtered = state.students
     .filter((s) => {
@@ -1771,6 +1778,7 @@ function renderRoster() {
       s.parent_guardian || "",
       rateTypeBadge,
       `<span class="status-badge ${s.deleted_at ? "inactive" : s.status && s.status.toUpperCase() === "C" ? "current" : "inactive"}">${s.deleted_at ? "Deleted" : (s.status || "")}</span>`,
+      escapeHtml(lastStatusChangeDates.get(String(s.id)) || ""),
       s.enrol_date || "",
       subjectText(s.subjects),
       scheduleText(s),
@@ -1778,7 +1786,6 @@ function renderRoster() {
       s.payment_method || "",
       s.phone || "",
       s.email || "",
-      escapeHtml(lastStatusChangeDates.get(String(s.id)) || ""),
       s.last_modification || "",
       `<div class="row-actions"><button class="small" data-profile="${s.id}">Profile</button>${s.deleted_at && canDeleteStudentRecords() ? `<button class="small" data-restore-student="${s.id}">Restore</button>` : deleteAction(s.id)}</div>`,
     ];
@@ -1790,6 +1797,7 @@ function renderRoster() {
     "Parent / Guardian",
     sortHeader("rate_type", "Rate Type"),
     sortHeader("status", "Status"),
+    "Last Change",
     sortHeader("enrol_date", "Enrol Date"),
     sortHeader("subjects", "Subjects"),
     "Weekly Schedule",
@@ -1797,7 +1805,6 @@ function renderRoster() {
     "Pay Method",
     "Phone",
     "Email",
-    "Last Change (UTC)",
     "Last Modification",
     "Actions",
   ];
@@ -3257,12 +3264,22 @@ function editStudent(id) {
   }
   const form = qs("#studentForm");
   closeWorkflow();
+  form.reset();
   form.classList.remove("collapsed");
   Object.entries(student).forEach(([key, value]) => {
     if (form.elements[key]) form.elements[key].value = value ?? "";
   });
   setSelectedSubjects(student.subjects);
   setScheduleRows(student.schedules || []);
+  const lastChange = qs("#studentLastStatusChange");
+  lastChange.textContent = rosterStatusChangeDates().get(String(student.id)) || "No recorded status change";
+  lastChange.parentElement.hidden = false;
+  qs("#studentStatusScheduling").hidden = false;
+  qs("#studentStatusTimezone").textContent = state.centre_timezone || "centre local time";
+  qs("#studentPendingStatus").hidden = !student.pending_status_date;
+  qs("#studentPendingStatusDescription").textContent = student.pending_status_date
+    ? `Pending status change: ${student.status} → ${student.pending_status} on ${student.pending_status_date}`
+    : "";
   qs("#formTitle").textContent = "Modify Student";
 }
 
@@ -3292,6 +3309,8 @@ function clearStudentForm() {
 
 function showAddStudentForm() {
   qs("#studentForm").reset();
+  qs("#studentLastStatusChange").parentElement.hidden = true;
+  qs("#studentStatusScheduling").hidden = true;
   qs("#studentForm").elements.id.value = "";
   closeWorkflow();
   setSelectedSubjects("");
@@ -4277,10 +4296,14 @@ qs("#studentForm").addEventListener("submit", async (event) => {
   data.schedules = collectScheduleRows();
   const id = data.id;
   delete data.id;
-  await api(id ? `/api/students/${id}` : "/api/students", { method: id ? "PUT" : "POST", body: JSON.stringify(data) });
-  toast(id ? "Student updated" : "Student added");
-  clearStudentForm();
-  await load();
+  try {
+    await api(id ? `/api/students/${id}` : "/api/students", { method: id ? "PUT" : "POST", body: JSON.stringify(data) });
+    toast(id ? "Student updated" : "Student added");
+    clearStudentForm();
+    await load();
+  } catch (error) {
+    toast(`Failed to save: ${error.message}`);
+  }
 });
 
 qs("#settingsForm").addEventListener("submit", async (event) => {
