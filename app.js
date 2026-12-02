@@ -1550,7 +1550,7 @@ function renderFeeTracker() {
   const canVerifyPad = canDeleteStudentRecords();
   const visibleMonths = feeVisibleMonths();
   renderFeeMonthControls(visibleMonths);
-  const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Total Paid (All Months)", "Current Month Balance"];
+  const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Current Month Balance", "Total Paid (All Months)"];
   const body = rows.map((row) => [
     row.number,
     `<span class="${[isCurrentMonthOverdue(row) ? "overdue-name" : "", isActiveDuplicateName(row) ? "duplicate-name" : ""].filter(Boolean).join(" ")}">${row.student_name}</span>`,
@@ -1568,14 +1568,14 @@ function renderFeeTracker() {
       const label = escapeHtml(`${row.student_name}, ${m} payment${pending ? ", pending PAD verification" : ""}`);
       return `<input class="payment-input${pending ? " pad-pending" : ""}" data-student="${row.id}" data-month="${m}" value="${suggested ?? (row.months[m] || "")}" aria-label="${label}" inputmode="decimal"${pending && !canVerifyPad ? " readonly" : ""}>`;
     }),
-    paymentMoney.format(row.total_paid),
     money(row.balance),
+    paymentMoney.format(row.total_paid),
   ]);
   const totalRow = (label, totals) => [
     "", label, "", "", "", "", "", money(totals.stdFee), "", number(totals.units),
     ...visibleMonths.map((m) => paymentMoney.format(totals.months[m])),
-    paymentMoney.format(totals.totalPaid),
     money(totals.balance),
+    paymentMoney.format(totals.totalPaid),
   ];
   if (rows.length !== statusRows.length) {
     body.push(totalRow("Visible Students Subtotal", feeTotals(rows)));
