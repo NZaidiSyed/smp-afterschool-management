@@ -1582,8 +1582,10 @@ function renderFeeTracker() {
   }
   body.push(totalRow(allStudents ? "All Students Total" : "Current Students Total", feeTotals(statusRows)));
   renderTable(qs("#feeTable"), headers, body, { footerLast: true });
-  qs("#feePadReview").hidden = !Object.keys(pendingPad).length;
-  qs("#feePadReviewMessage").textContent = `Pending PAD payments for ${padMonth}: ${Object.keys(pendingPad).length}. Yellow amounts are excluded from paid totals until verified.`;
+  const pendingAmounts = Object.values(pendingPad);
+  const pendingTotal = pendingAmounts.reduce((sum, amount) => sum + amount, 0);
+  qs("#feePadReview").hidden = !pendingAmounts.length;
+  qs("#feePadReviewMessage").textContent = `Pending PAD students (${padMonth}): ${number(pendingAmounts.length)} · Total to verify: ${paymentMoney.format(pendingTotal)}. Yellow amounts are excluded from paid totals until verified.`;
   qs("#verifyPadPayments").hidden = !canVerifyPad;
   document.querySelectorAll("#feeTable .payment-input").forEach((input) => {
     input.addEventListener("change", () => savePayment(input));
