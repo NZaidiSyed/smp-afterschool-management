@@ -15,6 +15,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse, urlunparse, parse_qs
 from urllib.request import Request, urlopen
+from uuid import UUID
 from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 from attendance import Attendance, ensure_schema as ensure_attendance_schema
@@ -1833,6 +1834,36 @@ def decision_html_page(title, success, message):
 </body>
 </html>"""
 
+STAFF_PORTAL_ROLES = {"principal_owner", "administrator", "office_manager", "office_assistant", "staff"}
+STAFF_PORTAL_ADMIN_ROLES = {"principal_owner", "administrator"}
+
+
+def staff_portal_role(value):
+    role = str(value or "").strip().lower().replace(" ", "_")
+    aliases = {
+        "manager": "principal_owner", "owner": "principal_owner", "principal": "principal_owner",
+        "admin": "administrator",
+    }
+    return aliases.get(role, role if role in STAFF_PORTAL_ROLES else "staff")
+
+
+def staff_portal_profile(row):
+    staff = rowdict(row)
+    name = staff.get("staff_name") or ""
+    role = staff_portal_role(staff.get("role") or staff.get("role_title"))
+    return {
+        "id": str(staff["id"]) if PG_MODE else staff["id"],
+        "name": name,
+        "email": staff.get("email") or "",
+        "role": role,
+        "dept": staff.get("subject") or "Administration",
+        "pos": staff.get("role_title") or role,
+        **({"phone": staff["phone"] or ""} if "phone" in staff else {}),
+        "av": "".join(part[0] for part in name.split()).upper()[:2],
+        "active": str(staff.get("active")).lower() not in {"false", "0", "none"},
+    }
+
+
 def staff_data_snapshot(conn, staff_id=None):
     from datetime import datetime
     week_start = get_monday_of_current_week()
@@ -1869,21 +1900,7 @@ def staff_data_snapshot(conn, staff_id=None):
         announcements = conn.execute("SELECT * FROM announcements").fetchall()
 
     schedules = scheduler_published_rows(conn, week_start, schedules)
-    users = []
-    for m in members:
-        d = rowdict(m)
-        role = d.get("role") or d.get("role_title") or "staff"
-        db_active_bool = d.get("active") not in [False, "false", "False", 0, "0", None]
-        users.append({
-            "id": d["id"],
-            "name": d.get("staff_name") or "",
-            "email": d.get("email") or "",
-            "role": "office_manager" if role.lower() in ["office_manager", "office manager"] else "principal_owner" if role.lower() in ["manager", "admin", "administrator", "owner", "principal_owner", "principal"] else "staff",
-            "dept": d.get("subject") or "Administration",
-            "pos": role,
-            "av": "".join([part[0] for part in str(d.get("staff_name")).split(" ") if part]).upper()[:2],
-            "active": db_active_bool
-        })
+    users = [staff_portal_profile(member) for member in members]
 
     schedule = None
     publication = scheduler_publication(conn, week_start)
@@ -4536,7 +4553,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return False
             d = rowdict(row)
             role = str(d.get("role") or d.get("role_title") or "").lower()
-            if role not in ["manager", "administrator", "principal_owner", "owner", "principal_owner"]:
+            if staff_portal_role(role) not in STAFF_PORTAL_ADMIN_ROLES | {"office_manager"}:
                 self.send_json({"error": "Forbidden: manager role required"}, 403)
                 return False
         return True
@@ -4551,6 +4568,12 @@ class Handler(SimpleHTTPRequestHandler):
         # ── Healthz check (mobile) ──
         if parsed.path == "/api/healthz" or parsed.path == "/api/health":
             self.send_json({"status": "ok", "timestamp": datetime.now().isoformat(), "server": "Python/SQLite"})
+            return True
+
+        staff_profile = re.fullmatch(r"/api/staffbase/staff/([^/]+)", parsed.path)
+        if staff_profile:
+            if self.require_auth() and self.require_permission("manage_staff"):
+                self.read_staffbase_profile(staff_profile.group(1))
             return True
 
         # ── GET staffbase data snapshot ──
@@ -5296,14 +5319,9 @@ class Handler(SimpleHTTPRequestHandler):
         def desktop_staff_row(m):
             d = rowdict(m)
             pos_val = d.get("role_title") or "staff"
-            email_val = str(d.get("email") or "").lower().strip()
             db_role = str(d.get("role") or "").lower().strip()
             
-            # Map role based on position, db override role, or admin email override
-            if email_val in ["syedzaidipk@gmail.com", "aneelanajam1@gmail.com", "najampk@gmail.com"] or db_role == "manager" or pos_val.lower() in ["manager", "admin", "administrator", "owner", "principal_owner", "principal"]:
-                desktop_role = "principal_owner"
-            else:
-                desktop_role = pos_val
+            desktop_role = staff_portal_role(db_role or pos_val)
                 
             return {
                 "id": d["id"],
@@ -7145,82 +7163,96 @@ class Handler(SimpleHTTPRequestHandler):
             return
         self.send_json({"ok": False, "error": "Not found"}, 404)
 
+    def staffbase_profile_scope(self, conn, raw_id):
+        staff_id = str(UUID(raw_id)) if PG_MODE else int(raw_id)
+        branch = current_branch_id(conn)
+        if PG_MODE:
+            return "public.staff_members", "id=? AND branch_id=? AND organization_id=?", (staff_id, branch, current_org_id(conn))
+        return "staff_members", "id=? AND branch_id=?", (staff_id, branch)
+
+    def read_staffbase_profile(self, raw_id):
+        try:
+            with db() as conn:
+                table, condition, scope = self.staffbase_profile_scope(conn, raw_id)
+                member = execute(conn, f"""
+                    SELECT id, staff_name, email, role, subject, role_title, phone, active
+                    FROM {table} WHERE {condition}
+                    """, scope).fetchone()
+                if member is None:
+                    self.send_json({"error": "Staff member not found in this branch."}, 404)
+                    return
+                profile = staff_portal_profile(member)
+                self.send_json({"ok": True, "user": profile})
+        except ValueError:
+            self.send_json({"error": "Invalid staff record ID."}, 400)
+
+    def update_staffbase_profile(self, raw_id):
+        try:
+            payload = self.read_json()
+            name = str(payload.get("name") or "").strip()
+            email = str(payload.get("email") or "").strip()
+            role = str(payload.get("role") or "staff").strip()
+            if role == "manager":
+                role = "principal_owner"
+            pin = str(payload.get("pin") or "").strip()
+            password = str(payload.get("password") or "")
+            if not name or not email:
+                raise ValueError("Name and email are required.")
+            if role not in STAFF_PORTAL_ROLES:
+                raise ValueError("Select a valid staff role.")
+            if pin and not re.fullmatch(r"[0-9]{4}", pin):
+                raise ValueError("Enter a four-digit PIN, or leave it blank.")
+            if len(password.encode("utf-8")) > 72:
+                raise ValueError("Password must be at most 72 bytes.")
+            if "active" in payload and not isinstance(payload["active"], bool):
+                raise ValueError("Active status must be true or false.")
+
+            with db() as conn:
+                table, condition, scope = self.staffbase_profile_scope(conn, raw_id)
+                if not PG_MODE:
+                    conn.execute("BEGIN IMMEDIATE")
+                lock = " FOR UPDATE" if PG_MODE else ""
+                existing = execute(conn, f"SELECT role FROM {table} WHERE {condition}{lock}", scope).fetchone()
+                if existing is None:
+                    self.send_json({"error": "Staff member not found in this branch."}, 404)
+                    return
+                if (password or role in STAFF_PORTAL_ADMIN_ROLES
+                        or staff_portal_role(existing["role"]) in STAFF_PORTAL_ADMIN_ROLES):
+                    if not self.require_permission("admin"):
+                        return
+
+                initials = "".join(part[0] for part in name.split()).upper()[:2]
+                dept = str(payload.get("dept") or "Administration").strip()
+                position = str(payload.get("pos") or "").strip()
+                phone = str(payload["phone"] or "").strip() if "phone" in payload else None
+                member = execute(conn, f"""
+                    UPDATE {table}
+                    SET staff_name=?, email=?, role=?, subject=?, role_title=?, avatar_initials=?,
+                        phone=COALESCE(?, phone), pin=COALESCE(?, pin), pin_hash=COALESCE(?, pin_hash),
+                        password_hash=COALESCE(?, password_hash), active=COALESCE(?, active),
+                        updated_at=CURRENT_TIMESTAMP
+                    WHERE {condition}
+                    RETURNING id, staff_name, email, role, subject, role_title, phone, active
+                    """, (name, email, role, dept, position, initials, phone, pin or None,
+                          hash_bcrypt(pin) if pin else None, hash_bcrypt(password) if password else None,
+                          payload.get("active"), *scope)).fetchone()
+                profile = staff_portal_profile(member)
+                conn.commit()
+            self.send_json({"ok": True, "user": profile})
+        except (TypeError, ValueError) as exc:
+            self.send_json({"error": str(exc)}, 400)
+        except Exception:
+            self.log_error("Unable to save staff profile")
+            self.send_json({"error": "The staff record could not be saved. Please try again."}, 500)
+
     def do_PUT(self):
         parsed = urlparse(self.path)
         # ── PUT staff member details (from staffbase) ──
-        staff_base_match = re.match(r"^/api/staffbase/staff/([^/]+)$", parsed.path)
+        staff_base_match = re.fullmatch(r"/api/staffbase/staff/([^/]+)", parsed.path)
         if staff_base_match:
-            staff_id = staff_base_match.group(1)
-            if not self.require_auth():
+            if not self.require_auth() or not self.require_permission("manage_staff"):
                 return
-            role_allowed = False
-            if self.auth_access:
-                u_role = str(self.auth_access.get("role") or "").lower()
-                if u_role in ["admin", "office manager", "manager", "principal_owner", "administrator", "owner"]:
-                    role_allowed = True
-            if not role_allowed:
-                self.send_json({"error": "Forbidden"}, 403)
-                return
-
-            payload = self.read_json()
-            name = str(payload.get("name", "")).strip()
-            email = str(payload.get("email", "")).strip()
-            role = str(payload.get("role", "staff")).strip()
-            dept = str(payload.get("dept", "Administration")).strip()
-            pos = str(payload.get("pos", "")).strip()
-            pin = str(payload.get("pin", "")).strip()
-            password = str(payload.get("password", "")).strip()
-
-            if not name or not email:
-                self.send_json({"error": "name and email are required"}, 400)
-                return
-
-            db_role = "manager" if role in ["principal_owner", "administrator", "office_manager", "manager"] else "staff"
-            initials = "".join([part[0] for part in name.split(" ") if part]).upper()[:2]
-
-            with db() as conn:
-                if PG_MODE:
-                    existing = conn.execute("SELECT pin, pin_hash, password_hash, active FROM public.staff_members WHERE id=%s", (staff_id,)).fetchone()
-                    d_exist = rowdict(existing) if existing else {}
-                    
-                    pin_val = pin if pin else d_exist.get("pin")
-                    pin_h = hash_bcrypt(pin) if pin else d_exist.get("pin_hash")
-                    pw_h = hash_bcrypt(password) if password else d_exist.get("password_hash")
-                    
-                    db_active_bool = d_exist.get("active") not in [False, "false", "False", 0, "0"]
-                    active_val = payload.get("active") if "active" in payload else db_active_bool
-                    
-                    conn.execute(
-                        """
-                        UPDATE public.staff_members
-                        SET staff_name=%s, email=%s, role=%s, subject=%s, role_title=%s,
-                            avatar_initials=%s, pin=%s, pin_hash=%s, password_hash=%s, active=%s, updated_at=now()
-                        WHERE id=%s
-                        """,
-                        (name, email, db_role, dept, pos, initials, pin_val, pin_h, pw_h, active_val, staff_id)
-                    )
-                else:
-                    existing = conn.execute("SELECT pin, pin_hash, password_hash, active FROM staff_members WHERE id=?", (int(staff_id),)).fetchone()
-                    d_exist = rowdict(existing) if existing else {}
-                    
-                    pin_val = pin if pin else d_exist.get("pin")
-                    pin_h = hash_bcrypt(pin) if pin else d_exist.get("pin_hash")
-                    pw_h = hash_bcrypt(password) if password else d_exist.get("password_hash")
-                    
-                    db_active_bool = d_exist.get("active") not in [False, "false", "False", 0, "0"]
-                    active_val = 1 if (payload.get("active") if "active" in payload else db_active_bool) else 0
-                    
-                    conn.execute(
-                        """
-                        UPDATE staff_members
-                        SET staff_name=?, email=?, role=?, subject=?, role_title=?,
-                            avatar_initials=?, pin=?, pin_hash=?, password_hash=?, active=?, updated_at=CURRENT_TIMESTAMP
-                        WHERE id=?
-                        """,
-                        (name, email, db_role, dept, pos, initials, pin_val, pin_h, pw_h, active_val, int(staff_id))
-                    )
-                conn.commit()
-            self.send_json({"ok": True})
+            self.update_staffbase_profile(staff_base_match.group(1))
             return
 
         # ── PUT staff notifications-seen ──

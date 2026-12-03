@@ -3204,7 +3204,7 @@ function renderStaffTable(list) {
     <td data-label="Role">${roleBadge(u.role)}</td>
     <td data-label="Department"><div style="display:flex;align-items:center;gap:6px">${deptDot(u.dept)}<span>${u.dept}</span></div></td>
     <td data-label="Position" style="font-size:12.5px;color:var(--tx-2)">${u.pos}</td>
-    <td data-label="PIN Code"><code style="background:var(--bg);padding:2px 8px;border-radius:5px;font-size:12px;border:1px solid var(--bdr)">${u.pin}</code></td>
+    <td data-label="PIN Code"><code style="background:var(--bg);padding:2px 8px;border-radius:5px;font-size:12px;border:1px solid var(--bdr)">${u.pin || '—'}</code></td>
     <td data-label="Phone" style="font-size:12px;color:var(--tx-2)">${u.phone || '—'}</td>
     <td data-label="Status"><span class="badge ${u.active?'badge-green':'badge-gray'}">${u.active?'Active':'Inactive'}</span></td>
     ${can('manage_staff')?`<td data-label="Actions"><div style="display:flex;gap:5px"><button class="btn btn-sm" onclick="editStaff('${u.id}')"><i class="ti ti-edit"></i></button><button class="btn btn-sm ${u.active?'btn-red':'btn-green'}" onclick="toggleStaff('${u.id}')">${u.active?'Deactivate':'Activate'}</button>${canDelete?`<button class="btn btn-sm btn-red" onclick="confirmDeleteStaff('${u.id}')" title="Permanently delete this inactive employee"><i class="ti ti-trash"></i> Delete</button>`:''}</div></td>`:''}
@@ -3326,12 +3326,41 @@ async function permanentDeleteStaff(id) {
   pgStaff();
   toast(`Employee "${u.name}" has been permanently deleted.`, 'ok');
 }
-function editStaff(id) {
-  const u = USERS.find(x => x.id === id);
-  openModal(`Edit Staff — ${u.name}`, `
+function staffProfileUsesServer() {
+  return USE_API || window.parent !== window;
+}
+
+async function requestStaffProfile(id, changes) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (!document.cookie.split(';').some(cookie => cookie.trim().startsWith('access_token='))) {
+    const token = new URLSearchParams(window.location.search).get('access_token');
+    if (token) headers.Authorization = `Bearer ${token}`;
+  }
+  const response = await fetch(`${API_BASE}/staff/${encodeURIComponent(id)}`, {
+    method: changes ? 'PUT' : 'GET',
+    headers,
+    ...(changes && { body: JSON.stringify(changes) }),
+  });
+  const result = await response.json();
+  if (!response.ok || !result.user) throw new Error(result.error || 'The server did not return a staff record.');
+  return result.user;
+}
+
+async function editStaff(id) {
+  let u = USERS.find(x => String(x.id) === String(id));
+  if (!u || !can('manage_staff')) return;
+  if (staffProfileUsesServer()) {
+    try {
+      u = await requestStaffProfile(id);
+    } catch (error) {
+      toast(`Could not load staff details. ${error.message}`, 'err');
+      return;
+    }
+  }
+  openModal('Edit Staff', `
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-      <div class="fg"><label class="fl">Full name</label><input class="fc" id="ef-name" value="${u.name}"></div>
-      <div class="fg"><label class="fl">Email</label><input class="fc" id="ef-email" value="${u.email}"></div>
+      <div class="fg"><label class="fl">Full name</label><input class="fc" id="ef-name"></div>
+      <div class="fg"><label class="fl">Email</label><input class="fc" id="ef-email"></div>
       <div class="fg"><label class="fl">Role</label><select class="fc" id="ef-role">
         ${(function() {
           const isOwner = CU.role === 'principal_owner';
@@ -3354,53 +3383,69 @@ function editStaff(id) {
           return roleOptions;
         })()}
       </select></div>
-      <div class="fg"><label class="fl">Department</label><select class="fc" id="ef-dept">${SUBJECTS.map(d=>`<option value="${d}" ${u.dept===d?'selected':''}>${d}</option>`).join('')}</select></div>
-      <div class="fg"><label class="fl">Position</label><input class="fc" id="ef-pos" value="${u.pos}"></div>
-      <div class="fg"><label class="fl">Phone</label><input class="fc" id="ef-phone" value="${u.phone}"></div>
-      <div class="fg"><label class="fl">New PIN (4 digits)</label><input class="fc" id="ef-pin" value="${u.pin}" maxlength="4"></div>
-      <div class="fg"><label class="fl">Password (Admins only)</label><input class="fc" id="ef-pass" type="password" value="${u.password || ''}" placeholder="Password for Admin login"></div>
+      <div class="fg"><label class="fl">Department</label><select class="fc" id="ef-dept"></select></div>
+      <div class="fg"><label class="fl">Position</label><input class="fc" id="ef-pos"></div>
+      <div class="fg"><label class="fl">Phone</label><input class="fc" id="ef-phone"></div>
+      <div class="fg"><label class="fl">New PIN (4 digits)</label><input class="fc" id="ef-pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="4" placeholder="Leave blank to keep current PIN"></div>
+      <div class="fg"><label class="fl">Password (Admins only)</label><input class="fc" id="ef-pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep current password"></div>
     </div>`,
-    `<button class="btn btn-primary" onclick="saveEditStaff(${id})"><i class="ti ti-device-floppy"></i> Save Changes</button><button class="btn" onclick="closeModal()">Cancel</button>`);
-}
-async function saveEditStaff(id) {
-  const name = $('ef-name').value.trim();
-  const duplicate = USERS.find(u => u.id !== id && u.name.trim().toLowerCase() === name.toLowerCase() && u.active);
-  if (duplicate) {
-    toast(`Duplicate staff member named "${name}" already exists.`, 'err');
-    return;
+    `<button class="btn btn-primary" id="ef-save" type="button"><i class="ti ti-device-floppy"></i> Save Changes</button><button class="btn" onclick="closeModal()">Cancel</button>`);
+  $('modal-root').querySelector('.modal-title').textContent = `Edit Staff — ${u.name}`;
+  $('ef-name').value = u.name || '';
+  $('ef-email').value = u.email || '';
+  $('ef-pos').value = u.pos || '';
+  $('ef-phone').value = u.phone || '';
+  for (const dept of new Set([...SUBJECTS, u.dept].filter(Boolean))) {
+    $('ef-dept').add(new Option(dept, dept));
   }
-  const pin = $('ef-pin').value;
-  const password = $('ef-pass')?.value || '';
-  USERS = USERS.map(u => u.id === id ? {
-    ...u,
-    name,
-    email: $('ef-email').value,
+  $('ef-dept').value = u.dept || SUBJECTS[0] || '';
+  $('ef-save').addEventListener('click', () => saveEditStaff(u));
+}
+
+async function saveEditStaff(user) {
+  const button = $('ef-save');
+  const changes = {
+    name: $('ef-name').value.trim(),
+    email: $('ef-email').value.trim(),
     role: $('ef-role').value,
     dept: $('ef-dept').value,
-    pos: $('ef-pos').value,
-    phone: $('ef-phone').value,
-    pin: pin || u.pin,
-    password: password || u.password || ''
-  } : u);
-  saveUsers();
-  if (USE_API) {
-    try {
-      await fetch(`${API_BASE}/staff/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name,
-          email: $('ef-email').value,
-          role: $('ef-role').value,
-          dept: $('ef-dept').value,
-          pos: $('ef-pos').value,
-          ...(pin ? { pin } : {}),
-          ...(password ? { password } : {})
-        })
-      });
-    } catch (e) { console.error('Staff update sync error:', e); }
+    pos: $('ef-pos').value.trim(),
+    phone: $('ef-phone').value.trim(),
+  };
+  const pin = $('ef-pin').value.trim();
+  const password = $('ef-pass').value;
+  if (!changes.name || !changes.email) {
+    toast('Name and email are required.', 'err');
+    return;
   }
-  closeModal(); pgStaff(); toast('Staff member updated!', 'ok');
+  if (pin && !/^\d{4}$/.test(pin)) {
+    toast('Enter a four-digit PIN, or leave it blank.', 'err');
+    return;
+  }
+  const duplicate = USERS.find(u => String(u.id) !== String(user.id)
+    && u.name.trim().toLowerCase() === changes.name.toLowerCase() && u.active);
+  if (duplicate) {
+    toast(`Duplicate staff member named "${changes.name}" already exists.`, 'err');
+    return;
+  }
+
+  button.disabled = true;
+  try {
+    const payload = { ...changes, ...(pin && { pin }), ...(password && { password }) };
+    const updated = staffProfileUsesServer()
+      ? await requestStaffProfile(user.id, payload)
+      : { ...user, ...payload };
+    USERS = USERS.map(u => String(u.id) === String(user.id) ? updated : u);
+    localStorage.setItem('sb_users', JSON.stringify(USERS));
+    notifyParent('sb_users', USERS);
+    if ($('ef-save') === button) closeModal();
+    pgStaff();
+    toast('Staff member updated!', 'ok');
+  } catch (error) {
+    toast(`Staff update failed. ${error.message}`, 'err');
+  } finally {
+    button.disabled = false;
+  }
 }
 function showAddStaff() {
   openModal('Add New Staff Member', `
