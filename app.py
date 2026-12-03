@@ -1226,6 +1226,7 @@ def ensure_staff_tables(conn):
         conn.execute("ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS slug text")
         conn.execute("UPDATE public.branches SET slug='calgary-ne' WHERE slug IS NULL")
         conn.execute("ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS code text")
+        conn.execute("ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS settings jsonb")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_branches_org_slug ON public.branches(organization_id, slug)")
         conn.execute(
             """
@@ -1296,6 +1297,8 @@ def ensure_staff_tables(conn):
         cols = [row["name"] for row in conn.execute("PRAGMA table_info(branches)").fetchall()]
         if "code" not in cols:
             conn.execute("ALTER TABLE branches ADD COLUMN code TEXT")
+        if "settings" not in cols:
+            conn.execute("ALTER TABLE branches ADD COLUMN settings TEXT")
         conn.commit()
         
         org_row = conn.execute("SELECT id FROM organizations ORDER BY created_at LIMIT 1").fetchone()
@@ -1864,6 +1867,42 @@ def staff_portal_profile(row):
     }
 
 
+def branch_settings_dict(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def staff_centre_name(organization, branch, configured_name=None):
+    branch = str(branch or "").strip()
+    generic = DEFAULT_SETTINGS["institution_name"].casefold()
+    for value in (configured_name, organization):
+        name = str(value or "").strip()
+        normalized = name.casefold()
+        if (name and normalized not in {"kumon", "kumon canada", generic}
+                and not normalized.startswith(generic + " - ")):
+            return name
+    if branch.casefold().startswith("kumon"):
+        return branch
+    return f"Kumon {branch}".strip()
+
+
+def staff_announcements(conn):
+    branch = current_branch_id(conn)
+    table = "public.announcements" if PG_MODE else "announcements"
+    organization = "organization_id=? AND " if PG_MODE else ""
+    scope = (current_org_id(conn), branch) if PG_MODE else (branch,)
+    rows = execute(conn, f"""
+        SELECT id, title, body, date, priority FROM {table}
+        WHERE {organization}(branch_id=? OR branch_id IS NULL) AND active
+        ORDER BY created_at DESC, id DESC LIMIT 100
+        """, scope).fetchall()
+    return [{**rowdict(row), "id": str(row["id"])} for row in rows]
+
+
 def staff_data_snapshot(conn, staff_id=None):
     from datetime import datetime
     week_start = get_monday_of_current_week()
@@ -1890,14 +1929,12 @@ def staff_data_snapshot(conn, staff_id=None):
         punches = conn.execute("SELECT * FROM public.staff_shift_punches").fetchall()
         requests = conn.execute("SELECT * FROM public.time_off_requests").fetchall()
         swaps = conn.execute("SELECT * FROM public.shift_swap_requests").fetchall()
-        announcements = conn.execute("SELECT * FROM public.announcements").fetchall()
     else:
         members = conn.execute("SELECT id, staff_name, email, role_title, role, subject, active FROM staff_members").fetchall()
         schedules = conn.execute("SELECT * FROM staff_schedules WHERE week_start=?", (week_start,)).fetchall()
         punches = conn.execute("SELECT * FROM staff_shift_punches").fetchall()
         requests = conn.execute("SELECT * FROM time_off_requests").fetchall()
         swaps = conn.execute("SELECT * FROM shift_swap_requests").fetchall()
-        announcements = conn.execute("SELECT * FROM announcements").fetchall()
 
     schedules = scheduler_published_rows(conn, week_start, schedules)
     users = [staff_portal_profile(member) for member in members]
@@ -2012,18 +2049,6 @@ def staff_data_snapshot(conn, staff_id=None):
                 "postedAt": d["posted_at"]
             })
 
-    announcements_out = []
-    for a in announcements:
-        d = rowdict(a)
-        announcements_out.append({
-            "id": str(d["id"]),
-            "title": d["title"],
-            "body": d["body"],
-            "date": d["date"],
-            "important": d["priority"] == "high",
-            "priority": d["priority"]
-        })
-
     teacher_assignments = []
     if is_manager:
         try:
@@ -2037,50 +2062,13 @@ def staff_data_snapshot(conn, staff_id=None):
         except Exception as e:
             print("Error fetching teacher assignments from app_meta:", e)
 
-    org_name = "Kumon Canada"
-    branch_name = "Cityscape Square"
-    branch_code = "CCS001"
-    settings = {}
-    try:
-        settings = get_settings(conn)
-        if PG_MODE:
-            org_id = current_org_id(conn)
-            org_row = conn.execute("SELECT name FROM public.organizations WHERE id=%s", (org_id,)).fetchone()
-            if org_row:
-                org_name = rowdict(org_row)["name"]
-            branch_row = conn.execute("SELECT name, code FROM public.branches WHERE organization_id=%s ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
-            if branch_row:
-                branch_name = rowdict(branch_row)["name"]
-                branch_code = rowdict(branch_row)["code"] or ""
-        else:
-            org_row = conn.execute("SELECT id, name FROM organizations ORDER BY created_at LIMIT 1").fetchone()
-            if org_row:
-                org_id = org_row[0]
-                org_name = org_row[1]
-                branch_row = conn.execute("SELECT name, code FROM branches WHERE organization_id=? ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
-                if branch_row:
-                    branch_name = branch_row[0]
-                    branch_code = branch_row[1] or ""
-    except Exception as e:
-        print("Error fetching org/branch info in staff_data_snapshot:", e)
-    branch_settings = {}
-    try:
-        if PG_MODE:
-            org_id = current_org_id(conn)
-            branch_row = conn.execute("SELECT settings FROM public.branches WHERE organization_id=%s ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
-        else:
-            org_row = conn.execute("SELECT id FROM organizations ORDER BY created_at LIMIT 1").fetchone()
-            org_id = org_row[0] if org_row else 1
-            branch_row = conn.execute("SELECT settings FROM branches WHERE organization_id=? ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
-        
-        if branch_row and branch_row[0]:
-            import json
-            if isinstance(branch_row[0], dict):
-                branch_settings = branch_row[0]
-            else:
-                branch_settings = json.loads(branch_row[0])
-    except Exception as e:
-        print("Error fetching branch settings JSON:", e)
+    settings = get_settings(conn)
+    org_name = settings["institution_name"]
+    branch_name = settings["branch_name"]
+    branch_code = settings["branch_code"] or ""
+    branch_table = "public.branches" if PG_MODE else "branches"
+    branch_row = execute(conn, f"SELECT settings FROM {branch_table} WHERE id=?", (current_branch_id(conn),)).fetchone()
+    branch_settings = branch_settings_dict(branch_row["settings"]) if branch_row else {}
 
     return {
         "teacher_assignments": teacher_assignments,
@@ -2088,7 +2076,8 @@ def staff_data_snapshot(conn, staff_id=None):
             "lat": branch_settings.get("lat", 43.7615),
             "lng": branch_settings.get("lng", -79.4111),
             "radius": branch_settings.get("radius", 300),
-            "name": branch_settings.get("name") or (f"{org_name} - {branch_name}" if branch_name else org_name),
+            "name": settings["staff_centre_name"],
+            "centreName": settings["staff_centre_name"],
             "address": branch_settings.get("address") or (f"{branch_name} Branch ({branch_code})" if branch_code else branch_name),
             "website": branch_settings.get("website", "www.kumon.com"),
             "email": branch_settings.get("email") or settings.get("support_email", "support@smp.edu"),
@@ -2101,7 +2090,6 @@ def staff_data_snapshot(conn, staff_id=None):
         "subjects": configured_subjects(settings),
         "schedule": schedule,
         "requests": requests_out,
-        "announcements": announcements_out,
         "messages": [],
         "clock_data": clock_data,
         "checkin_log": checkin_log,
@@ -2444,7 +2432,7 @@ def get_settings(conn):
         ).fetchone()
         branch_row = conn.execute(
             """
-            SELECT name, code FROM public.branches
+            SELECT name, code, settings FROM public.branches
             WHERE organization_id=%s
             ORDER BY created_at LIMIT 1
             """,
@@ -2478,6 +2466,8 @@ def get_settings(conn):
         })
         if month_position(values.get("current_month")) < month_position(current_month_label()):
             values["current_month"] = current_month_label()
+        branch_settings = branch_settings_dict(branch_row["settings"]) if branch_row else {}
+        values["staff_centre_name"] = staff_centre_name(values["institution_name"], values["branch_name"], branch_settings.get("name"))
         return values
     
     rows = conn.execute("SELECT key, value FROM app_meta").fetchall()
@@ -2485,7 +2475,7 @@ def get_settings(conn):
     
     org_row = conn.execute("SELECT id, name FROM organizations ORDER BY created_at LIMIT 1").fetchone()
     org_id = org_row[0] if org_row else 1
-    branch_row = conn.execute("SELECT name, code FROM branches WHERE organization_id=? ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
+    branch_row = conn.execute("SELECT name, code, settings FROM branches WHERE organization_id=? ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
     
     values.update({
         "institution_name": org_row[1] if org_row else DEFAULT_SETTINGS["institution_name"],
@@ -2497,6 +2487,8 @@ def get_settings(conn):
         values.setdefault(key, value)
     if month_position(values.get("current_month")) < month_position(current_month_label()):
         values["current_month"] = current_month_label()
+    branch_settings = branch_settings_dict(branch_row["settings"]) if branch_row else {}
+    values["staff_centre_name"] = staff_centre_name(values["institution_name"], values["branch_name"], branch_settings.get("name"))
     return values
 
 
@@ -4559,6 +4551,24 @@ class Handler(SimpleHTTPRequestHandler):
         return True
 
 
+    def authorize_staff_portal(self, conn, parsed, *, write=False):
+        if parse_qs(parsed.query).get("centre") == ["1"]:
+            return self.require_auth() and self.require_permission("manage_staff")
+        if not self.require_staffbase_auth():
+            return False
+        try:
+            table, condition, scope = self.staffbase_profile_scope(conn, self.staff_id)
+            person = execute(conn, f"SELECT role FROM {table} WHERE {condition} AND active", scope).fetchone()
+        except (TypeError, ValueError):
+            person = None
+        if person is None:
+            self.send_json({"error": "Sign in again to continue."}, 401)
+            return False
+        if write and staff_portal_role(person["role"]) not in STAFF_PORTAL_ADMIN_ROLES | {"office_manager"}:
+            self.send_json({"error": "Only managers can make this change."}, 403)
+            return False
+        return True
+
     def handle_staffbase_get(self, parsed):
         # ── Health check ──
         if parsed.path == "/api/staffbase/health":
@@ -4823,24 +4833,11 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json(items)
             return True
 
-        # ── GET all announcements ──
-        if parsed.path == "/api/announcements":
+        if parsed.path in {"/api/staffbase/notices", "/api/announcements"}:
             with db() as conn:
-                if PG_MODE:
-                    rows = conn.execute("SELECT * FROM public.announcements WHERE active=true ORDER BY created_at DESC").fetchall()
-                else:
-                    rows = conn.execute("SELECT * FROM announcements WHERE active=1 ORDER BY created_at DESC").fetchall()
-                items = []
-                for r in rows:
-                    d = rowdict(r)
-                    items.append({
-                        "id": d["id"],
-                        "title": d["title"],
-                        "body": d["body"],
-                        "date": d["date"],
-                        "priority": d["priority"]
-                    })
-                self.send_json(items)
+                if self.authorize_staff_portal(conn, parsed):
+                    notices = staff_announcements(conn)
+                    self.send_json(notices if parsed.path == "/api/announcements" else {"notices": notices})
             return True
 
         # ── GET Manager: get team ──
@@ -5373,7 +5370,6 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/staffbase/teacher-assignments":
             payload = self.read_json()
             assignments = payload.get("assignments", [])
-            import json
             json_str = json.dumps(assignments)
             with db() as conn:
                 if PG_MODE:
@@ -5594,6 +5590,9 @@ class Handler(SimpleHTTPRequestHandler):
 
         # ── POST announcements sync (desktop) ──
         if parsed.path == "/api/staffbase/announcements":
+            with db() as conn:
+                if not self.authorize_staff_portal(conn, parsed, write=True):
+                    return True
             payload = self.read_json()
             ann_list = payload.get("announcements") if isinstance(payload, dict) and "announcements" in payload else payload
             if not isinstance(ann_list, list):
@@ -5749,55 +5748,46 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"ok": True})
             return True
 
-        # ── POST staff base school settings sync ──
         if parsed.path == "/api/staffbase/school":
-            payload = self.read_json()
-            if payload and isinstance(payload, dict):
-                import json
-                with db() as conn:
-                    if PG_MODE:
-                        org_id = current_org_id(conn)
-                        conn.execute(
-                            "UPDATE public.branches SET settings=%s, updated_at=now() WHERE organization_id=%s",
-                            (json.dumps(payload), org_id)
-                        )
-                        conn.execute(
-                            """
-                            UPDATE public.organizations
-                            SET name=%s, support_email=%s, operating_start=%s::time, operating_end=%s::time, updated_at=now()
-                            WHERE id=%s
-                            """,
-                            (
-                                payload.get("name", ""),
-                                payload.get("email", ""),
-                                payload.get("operatingStart", "15:00"),
-                                payload.get("operatingEnd", "20:00"),
-                                org_id
-                            )
-                        )
-                    else:
-                        org_row = conn.execute("SELECT id FROM organizations ORDER BY created_at LIMIT 1").fetchone()
-                        org_id = org_row[0] if org_row else 1
-                        conn.execute(
-                            "UPDATE branches SET settings=?, updated_at=CURRENT_TIMESTAMP WHERE organization_id=?",
-                            (json.dumps(payload), org_id)
-                        )
-                        conn.execute(
-                            """
-                            UPDATE organizations
-                            SET name=?, support_email=?, operating_start=?, operating_end=?, updated_at=CURRENT_TIMESTAMP
-                            WHERE id=?
-                            """,
-                            (
-                                payload.get("name", ""),
-                                payload.get("email", ""),
-                                payload.get("operatingStart", "15:00"),
-                                payload.get("operatingEnd", "20:00"),
-                                org_id
-                            )
-                        )
-                    conn.commit()
-            self.send_json({"ok": True})
+            with db() as conn:
+                if not self.authorize_staff_portal(conn, parsed, write=True):
+                    return True
+                changes = self.read_json()
+                if not isinstance(changes, dict) or ("name" in changes and not str(changes["name"] or "").strip()):
+                    self.send_json({"error": "Enter the school name before saving."}, 400)
+                    return True
+                changes.pop("centreName", None)
+                if "name" in changes:
+                    changes["name"] = str(changes["name"]).strip()
+                branch = current_branch_id(conn)
+                table = "public.branches" if PG_MODE else "branches"
+                lock = " FOR UPDATE" if PG_MODE else ""
+                if not PG_MODE:
+                    conn.execute("BEGIN IMMEDIATE")
+                row = execute(conn, f"SELECT settings, organization_id FROM {table} WHERE id=?{lock}", (branch,)).fetchone()
+                if row is None:
+                    self.send_json({"error": "Set up the centre branch before saving."}, 404)
+                    return True
+                values = branch_settings_dict(row["settings"]) | changes
+                native_json = "::jsonb" if PG_MODE else ""
+                execute(conn, f"UPDATE {table} SET settings=?{native_json}, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (json.dumps(values), branch))
+                if PG_MODE and {"email", "operatingStart", "operatingEnd"} & changes.keys():
+                    execute(conn, """
+                        UPDATE public.organizations SET support_email=COALESCE(?, support_email),
+                            operating_start=COALESCE(?::time, operating_start),
+                            operating_end=COALESCE(?::time, operating_end), updated_at=CURRENT_TIMESTAMP
+                        WHERE id=?
+                        """, (changes.get("email"), changes.get("operatingStart"), changes.get("operatingEnd"), row["organization_id"]))
+                elif not PG_MODE:
+                    aliases = {"email": "support_email", "operatingStart": "operating_start", "operatingEnd": "operating_end"}
+                    conn.executemany("""
+                        INSERT INTO app_meta(key,value) VALUES (?,?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                        """, [(key, changes[field]) for field, key in aliases.items() if changes.get(field) is not None])
+                centre_name = get_settings(conn)["staff_centre_name"]
+                conn.commit()
+            self.send_json({"ok": True, "centre_name": centre_name})
             return True
 
         # ── POST staff base subjects list sync ──
@@ -6460,49 +6450,31 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json(result)
             return True
 
-        # ── POST Manager: publish announcements (for mobile fan out) ──
-        if parsed.path == "/api/announcements":
-            if not self.require_staffbase_manager():
-                return True
-            payload = self.read_json()
-            title = str(payload.get("title", "")).strip()
-            body = str(payload.get("body", "")).strip()
-            priority = str(payload.get("priority", "normal")).strip()
-            if not title or not body:
-                self.send_json({"error": "title and body are required"}, 400)
-                return True
-            
-            today = datetime.now().strftime("%Y-%m-%d")
+        if parsed.path in {"/api/staffbase/notices", "/api/announcements"}:
             with db() as conn:
+                if not self.authorize_staff_portal(conn, parsed, write=True):
+                    return True
+                data = self.read_json()
+                title = str(data.get("title") or "").strip()
+                body = str(data.get("body") or "").strip()
+                if not title or not body or len(title) > 150 or len(body) > 4000:
+                    self.send_json({"error": "Enter a title of up to 150 characters and a message of up to 4,000 characters."}, 400)
+                    return True
+                priority = "high" if data.get("priority") == "high" else "normal"
+                branch = current_branch_id(conn)
+                today = datetime.now(centre_timezone(conn, branch)).date().isoformat()
                 if PG_MODE:
-                    row = conn.execute(
-                        """
-                        INSERT INTO public.announcements(organization_id, title, body, date, priority, active)
-                        VALUES (%s,%s,%s,%s,%s,true) RETURNING *
-                        """,
-                        (current_org_id(conn), title, body, today, priority)
-                    ).fetchone()
+                    row = conn.execute("""
+                        INSERT INTO public.announcements(organization_id, branch_id, title, body, date, priority, active)
+                        VALUES (%s,%s,%s,%s,%s,%s,true) RETURNING id
+                        """, (current_org_id(conn), branch, title, body, today, priority)).fetchone()
                 else:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO announcements(title, body, date, priority, active)
-                        VALUES (?,?,?,?,1)
-                        """,
-                        (title, body, today, priority)
-                    )
-                    row = conn.execute("SELECT * FROM announcements WHERE id=?", (cur.lastrowid,)).fetchone()
+                    row = conn.execute("""
+                        INSERT INTO announcements(branch_id, title, body, date, priority, active)
+                        VALUES (?,?,?,?,?,1) RETURNING id
+                        """, (branch, title, body, today, priority)).fetchone()
                 conn.commit()
-                
-                d = rowdict(row)
-                self.send_json({
-                    "id": d["id"],
-                    "title": d["title"],
-                    "body": d["body"],
-                    "date": d["date"],
-                    "priority": d["priority"],
-                    "skippedCount": 0,
-                    "skippedStaff": []
-                }, 201)
+                self.send_json({"id": str(row["id"]), "title": title, "body": body, "date": today, "priority": priority, "skippedCount": 0}, 201)
             return True
 
         return False

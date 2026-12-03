@@ -356,8 +356,9 @@ class Scheduler:
         row=self.week(week)
         published=json.loads(row['published_json']);draft=json.loads(row['draft_json'])
         shifts=draft if self.manager else [s for s in published if s['staff_id']==self.staff_id]
-        # Staff need only basic team shift details to choose a colleague exchange.
-        team=[{k:s[k] for k in ('id','staff_id','day','start','end','kind')} for s in published]
+        # Published team shifts are visible to managers only.
+        team=[{k:s[k] for k in ('id','staff_id','day','start','end','kind')} for s in published
+              if self.manager or s['staff_id']==self.staff_id]
         inbox=[dict(r) for r in self.q('SELECT * FROM scheduler_notifications WHERE scope=? AND staff_id=? ORDER BY created_at DESC LIMIT 100',(self.scope,self.staff_id or '')).fetchall()]
         swaps=[r for r in self.swap_rows() if self.manager or self.staff_id in (r['owner_id'],r['target_id'])]
         availability=[r for r in self.availability_rows() if self.manager or r['staff_id']==self.staff_id]

@@ -534,7 +534,6 @@ function renderAll() {
     qs("#tabCentreSetup")?.classList.add("active");
     qs("#centre-setup")?.classList.add("active");
   }
-  renderBrand();
   renderAuthState();
   applyRoleTabVisibility();
   const recCount = qs("#recordCount");
@@ -569,6 +568,7 @@ function renderAdminAreas() {
   }
   
   document.body.dataset.adminArea = activeAdminArea;
+  renderBrand();
   
   const welcomeHeading = qs("#adminChoicePanel h2");
   if (welcomeHeading) {
@@ -637,7 +637,7 @@ function renderBrand() {
   const branchCode = settings.branch_code;
   
   // Combine Organization Name and Branch Name
-  const headingText = branchName ? `${orgName} - ${branchName}` : orgName;
+  const headingText = settings.staff_centre_name || orgName || branchName;
   qs("#institutionHeading").textContent = headingText;
   
   // Append branch code to description/subtitle if it exists
@@ -2323,12 +2323,12 @@ function renderStaffAdministration() {
     } else if (roleLower === "office assistant" || roleLower === "office_assistant") {
       mappedRole = "office_assistant";
     }
-    const schoolName = state.settings.institution_name || "";
+    const centreName = state.settings?.staff_centre_name || "";
     const subjects = state.settings.subjects_offered || "";
     const weekdays = PRESENCE_WEEKDAYS.map(day => day.substring(0, 3)).join(",");
 
     let src = `staffbase.html?auto_email=${encodeURIComponent(email)}&auto_name=${encodeURIComponent(name)}&auto_role=${encodeURIComponent(mappedRole)}`;
-    src += `&school_name=${encodeURIComponent(schoolName)}`;
+    src += `&centre_display_name=${encodeURIComponent(centreName)}`;
     src += `&subjects=${encodeURIComponent(subjects)}`;
     src += `&weekdays=${encodeURIComponent(weekdays)}`;
     src += `&operating_start=${encodeURIComponent(state.settings?.operating_start || "15:00")}`;
@@ -4441,10 +4441,6 @@ function pushSettingsToStaffbase() {
     .split(",").map(s => s.trim()).filter(Boolean);
   const weekdays = PRESENCE_WEEKDAYS.map(day => day.substring(0, 3));
   
-  const orgName = state.settings?.institution_name || "";
-  const branchName = state.settings?.branch_name || "";
-  const schoolName = branchName ? (orgName + " - " + branchName) : orgName;
-
   const elStudents = (state.students || [])
     .filter(s => !s.deleted_at)
     .map(s => ({
@@ -4460,7 +4456,7 @@ function pushSettingsToStaffbase() {
   
   frame.contentWindow.postMessage({
     type: 'smp:settingsChanged',
-    school_name: schoolName,
+    centre_display_name: state.settings?.staff_centre_name,
     subjects,
     weekdays,
     operating_start: state.settings?.operating_start || '15:00',
@@ -4480,6 +4476,10 @@ window.addEventListener("message", (event) => {
   // so the Staff Administration views in index.html reflect the latest changes.
   if (event.data?.type === "sb:dataChanged") {
     const { key, data } = event.data;
+    if (key === "sb_school" && event.origin === location.origin && event.source === qs("#staffbaseFrame")?.contentWindow) {
+      load().catch(error => toast(error.message));
+      return;
+    }
     if (!state.staff) state.staff = { members: [], schedules: [], punches: [], weekdays: [] };
 
     if (key === "sb_users") {

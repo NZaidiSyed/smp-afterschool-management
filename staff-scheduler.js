@@ -38,7 +38,18 @@
     $('uatNote').hidden=!data.uat;$('loginOpen').hidden=window.parent!==window;$('workspaceLabel').textContent='STAFF ADMINISTRATION'+(data.uat?' · LOCAL UAT':'');
     document.body.dataset.schedulerRole=data.actor.manager?'manager':'staff';
     $('scheduleTitle').textContent = data.actor.manager ? 'Schedule Builder' : 'My Schedule';
-    $('scheduleIntro').textContent = data.actor.manager ? 'Plan and publish the weekly schedule.' : 'View your published shifts and manage your availability.';
+    const personalPortal = staffSessionRequired && !data.actor.manager;
+    $('scheduleIntro').textContent = data.actor.manager ? 'Plan and publish the weekly schedule.' : 'View your published shifts.';
+    for (const section of ['availability', 'swaps']) {
+      document.querySelector(`[data-tab="${section}"]`).hidden = personalPortal;
+      $(section).hidden = personalPortal;
+    }
+    if (personalPortal && ['availability', 'swaps'].includes(tab)) {
+      document.querySelectorAll('.section,.tabs button').forEach(node=>node.classList.remove('active'));
+      tab = 'schedule';
+      $(tab).classList.add('active');
+      document.querySelector('[data-tab="schedule"]').classList.add('active');
+    }
     $('scheduleEditHint').hidden = !data.actor.manager;
     $('actor').textContent = (data.staff.find(person=>person.id===data.actor.staff_id)?.name || data.actor.name)+' · '+(data.actor.manager?'Manager':'Staff');
     $('weekStatus').innerHTML=`<span class="badge ${data.has_unpublished_changes||dirty?'warning':''}">${data.actor.manager?(dirty?'Unsaved local edits':data.has_unpublished_changes?'Draft changes pending publication':'Saved'):'Published schedule'}</span><span>Draft revision ${data.actor.manager?data.revision:'—'}</span><span>Published revision ${data.published_revision||'none'}</span><span>${rows.length} shifts · ${(rows.reduce((a,s)=>a+(time(s.end)-time(s.start)-s.break_minutes)/60,0)).toFixed(1)} paid hours</span>`;

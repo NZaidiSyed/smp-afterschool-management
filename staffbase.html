@@ -209,7 +209,11 @@ img{display:block;max-width:100%}
 .login-body{padding:26px}
 .staff-pin-field{color:#fff;background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.3);font-size:16px;min-height:48px}
 .staff-pin-field option{color:var(--navy);background:#fff}
-#staff-pin-login button{width:100%;min-height:48px;justify-content:center}
+#pin-btn{width:100%;min-height:48px;justify-content:center}
+.login-secret{display:flex;gap:8px;align-items:stretch}
+.login-secret input{flex:1;min-width:0;font-size:16px}
+.login-secret button{min-width:56px;min-height:44px;color:#fff;background:transparent;border:1px solid rgba(255,255,255,.35)}
+.staff-notice-body{white-space:pre-wrap;overflow-wrap:anywhere}
 #pin-err{color:#fca5a5;font-size:13px;min-height:20px;margin:8px 0}
 #staff-sign-out{white-space:nowrap;min-height:44px}
 @media(max-width:480px){
@@ -477,7 +481,7 @@ img{display:block;max-width:100%}
     <div style="text-align:center;margin-bottom:28px">
       <div style="width:78px;height:78px;border-radius:22px;background:rgba(224,136,32,.15);border:2px solid rgba(224,136,32,.4);display:flex;align-items:center;justify-content:center;font-size:40px;margin:0 auto 16px">🏫</div>
       <div style="font-family:var(--serif);font-size:28px;color:#fff;letter-spacing:-.02em;margin-bottom:4px" class="school-name-text">SMP After School</div>
-      <div style="font-size:12px;color:rgba(255,255,255,.4)">Staff Scheduling & HR Management Portal</div>
+      <div style="font-size:12px;color:rgba(255,255,255,.4)">Staff Portal</div>
     </div>
     <div class="login-panel">
       <div class="login-tab-bar">
@@ -496,7 +500,7 @@ img{display:block;max-width:100%}
             </div>
             <div class="fg">
               <label class="fl" for="staff-pin" style="color:#fff">4-digit PIN</label>
-              <input class="fc staff-pin-field" id="staff-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required disabled aria-describedby="pin-err">
+              <div class="login-secret"><input class="fc staff-pin-field" id="staff-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required disabled aria-describedby="pin-err"><button class="btn" type="button" data-login-secret="staff-pin" aria-label="Show PIN" aria-controls="staff-pin" aria-pressed="false">Show</button></div>
             </div>
             <p id="pin-err" role="status" aria-live="polite"></p>
             <button class="btn-xl btn-gold" id="pin-btn" type="submit" disabled>Sign In</button>
@@ -505,7 +509,7 @@ img{display:block;max-width:100%}
         <!-- Admin tab -->
         <div id="tab-admin-panel" style="display:none">
           <div class="fg"><label class="fl" style="color:rgba(255,255,255,.4)">Email address</label><input type="email" class="fc" id="ln-email" placeholder="sarah@smp.edu" style="background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.15);color:#fff"></div>
-          <div class="fg"><label class="fl" style="color:rgba(255,255,255,.4)">Password</label><input type="password" class="fc" id="ln-pass" placeholder="••••••••" onkeydown="if(event.key==='Enter')doAdminLogin()" style="background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.15);color:#fff"></div>
+          <div class="fg"><label class="fl" for="ln-pass" style="color:#fff">Password</label><div class="login-secret"><input type="password" class="fc" id="ln-pass" placeholder="••••••••" onkeydown="if(event.key==='Enter')doAdminLogin()" style="background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.15);color:#fff"><button class="btn" type="button" data-login-secret="ln-pass" aria-label="Show password" aria-controls="ln-pass" aria-pressed="false">Show</button></div></div>
           <div id="admin-err" style="color:#f87171;font-size:12px;margin-bottom:8px;min-height:18px"></div>
           <button class="btn-xl btn-gold" onclick="doAdminLogin()" style="width:100%;justify-content:center">Sign In →</button>
         </div>
@@ -612,107 +616,43 @@ async function syncToServer(endpoint, data) {
   }
 }
 
-function saveSchool() {
+async function saveSchool(changes) {
+  const result = await requestStaffPortal('school', changes);
+  SCHOOL = { ...SCHOOL, ...changes, centreName: result.centre_name };
   localStorage.setItem('sb_school', JSON.stringify(SCHOOL));
-  syncToServer('school', SCHOOL);
+  initSchoolName();
+  if ('name' in changes) notifyParent('sb_school', { centreName: result.centre_name });
 }
 
 function initSchoolName() {
-  const name = SCHOOL.name || 'SMP After School';
-  applySchoolName(name);
-}
-
-function applySchoolName(name) {
-  if (!name) return;
-  SCHOOL.name = name;
+  const name = SCHOOL.centreName || SCHOOL.name || 'Kumon';
   document.title = `StaffBase — ${name}`;
-  // Update all school-name-text elements (login screen, sidebar, topbar, footer)
   document.querySelectorAll('.school-name-text').forEach(el => el.textContent = name);
-  const topbarLabel = document.getElementById('topbar-school-label');
-  if (topbarLabel) topbarLabel.innerHTML = `<i class="ti ti-building" style="font-size:13px"></i> ${name}`;
 }
 
-async function applySystemMetadata() {
-  const params = new URLSearchParams(window.location.search);
-  const paramSchoolName = params.get('school_name');
-  const paramSubjects = params.get('subjects');
-  const paramWeekdays = params.get('weekdays');
-  const paramOperatingStart = params.get('operating_start');
-  const paramOperatingEnd = params.get('operating_end');
+function applySystemMetadata() {
+  const params = new URLSearchParams(location.search);
+  applyCentreMetadata({
+    centre_display_name: params.get('centre_display_name'),
+    subjects: params.get('subjects')?.split(/[\n,]+/).map(value => value.trim()).filter(Boolean),
+    weekdays: params.get('weekdays')?.split(',').map(value => value.trim()).filter(Boolean),
+    operating_start: params.get('operating_start'),
+    operating_end: params.get('operating_end'),
+  });
+}
 
-  let changed = false;
-
-  if (paramSchoolName && paramSchoolName !== SCHOOL.name) {
-    SCHOOL.name = paramSchoolName;
-    changed = true;
+function applyCentreMetadata(metadata) {
+  if (metadata.centre_display_name) SCHOOL.centreName = metadata.centre_display_name;
+  if (metadata.subjects?.length) SUBJECTS = metadata.subjects;
+  if (metadata.weekdays?.length) {
+    SCHOOL.openDays = metadata.weekdays;
+    DAYS = metadata.weekdays;
+    FULL_DAYS = DAYS.map(day => WEEKDAY_NAMES[day] || day);
   }
-
-  if (paramOperatingStart && paramOperatingStart !== SCHOOL.operatingStart) {
-    SCHOOL.operatingStart = paramOperatingStart;
-    changed = true;
-  }
-
-  if (paramOperatingEnd && paramOperatingEnd !== SCHOOL.operatingEnd) {
-    SCHOOL.operatingEnd = paramOperatingEnd;
-    changed = true;
-  }
-
-  if (paramSubjects) {
-    const newSubjects = paramSubjects.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-    if (newSubjects.length > 0) {
-      const currentJSON = JSON.stringify(SUBJECTS);
-      const newJSON = JSON.stringify(newSubjects);
-      if (currentJSON !== newJSON) {
-        SUBJECTS = newSubjects;
-        localStorage.setItem('sb_subjects', JSON.stringify(SUBJECTS));
-        if (USE_API) {
-          await syncToServer('subjects', SUBJECTS);
-        }
-        changed = true;
-      }
-    }
-  }
-
-  if (paramWeekdays) {
-    const newDays = paramWeekdays.split(',').map(d => d.trim()).filter(Boolean);
-    if (newDays.length > 0) {
-      const currentJSON = JSON.stringify(SCHOOL.openDays);
-      const newJSON = JSON.stringify(newDays);
-      if (currentJSON !== newJSON) {
-        SCHOOL.openDays = newDays;
-        DAYS = newDays;
-        FULL_DAYS = DAYS.map(d => WEEKDAY_NAMES[d] || d);
-        
-        // Roster schedule safety sync
-        if (typeof USERS !== 'undefined' && typeof SCHEDULE !== 'undefined') {
-          USERS.forEach(u => {
-            if (ROLES[u.role]) {
-              if (!SCHEDULE.shifts[u.id]) SCHEDULE.shifts[u.id] = {};
-              DAYS.forEach(d => {
-                if (!SCHEDULE.shifts[u.id][d]) {
-                  SCHEDULE.shifts[u.id][d] = { type: 'Off', start: null, end: null, location: 'Office', notes: '', ack: false };
-                }
-              });
-            }
-          });
-          if (USE_API) {
-            await syncToServer('schedule', SCHEDULE);
-          } else {
-            localStorage.setItem('sb_schedule', JSON.stringify(SCHEDULE));
-          }
-        }
-
-        changed = true;
-      }
-    }
-  }
-
-  if (changed) {
-    localStorage.setItem('sb_school', JSON.stringify(SCHOOL));
-    if (USE_API) {
-      await syncToServer('school', SCHOOL);
-    }
-  }
+  if (metadata.operating_start) SCHOOL.operatingStart = metadata.operating_start;
+  if (metadata.operating_end) SCHOOL.operatingEnd = metadata.operating_end;
+  if (metadata.support_email) SCHOOL.email = metadata.support_email;
+  initSchoolName();
 }
 
 async function loadDataSnapshot() {
@@ -728,7 +668,6 @@ async function loadDataSnapshot() {
     if (Array.isArray(data.subjects) && data.subjects.length) SUBJECTS = data.subjects;
     if (data.schedule && Object.keys(data.schedule).length) SCHEDULE = data.schedule;
     if (Array.isArray(data.requests)) REQUESTS = data.requests;
-    if (Array.isArray(data.announcements)) ANNOUNCEMENTS = data.announcements;
     if (Array.isArray(data.messages)) MESSAGES = data.messages;
     if (data.clock_data && typeof data.clock_data === 'object') CLOCK_DATA = data.clock_data;
     if (Array.isArray(data.checkin_log)) CHECKIN_LOG = data.checkin_log;
@@ -785,7 +724,7 @@ async function probeServerAndLoadData() {
     SUBJECTS = JSON.parse(localStorage.getItem('sb_subjects')) || DEFAULT_SUBJECTS;
     SCHEDULE = JSON.parse(localStorage.getItem('sb_schedule')) || { published: true, publishedAt: '', week: '', weekKey: '', shifts: buildDefaultSchedule() };
     REQUESTS = JSON.parse(localStorage.getItem('sb_requests')) || [];
-    ANNOUNCEMENTS = JSON.parse(localStorage.getItem('sb_announcements')) || [];
+    ANNOUNCEMENTS = [];
     MESSAGES = JSON.parse(localStorage.getItem('sb_messages')) || [];
     CLOCK_DATA = JSON.parse(localStorage.getItem('sb_clock_data')) || {};
     CHECKIN_LOG = JSON.parse(localStorage.getItem('sb_checkin_log')) || [];
@@ -1037,11 +976,7 @@ function saveRequests() {
   syncToServer('requests', REQUESTS);
 }
 
-let ANNOUNCEMENTS = JSON.parse(localStorage.getItem('sb_announcements')) || [
-  { id:1, from:1, title:'End-of-year assembly — all staff required', body:'Please note the all-staff assembly on Friday June 14 at 9:00 AM in the gymnasium. Attendance is mandatory for all teaching and support staff. Agenda will be circulated by June 10.', date:'May 29', priority:'high' },
-  { id:2, from:2, title:'Schedule published for week of May 26', body:'Your schedule for the week of May 26 has been published. Please log in to review your shifts and acknowledge each day. Contact the office if you have any concerns.', date:'May 28', priority:'normal' },
-  { id:3, from:3, title:'Reminder: report card submissions due June 7', body:'All report card submissions must be completed by end of day Friday June 7. Please contact the main office if you require an extension. Late submissions will be flagged.', date:'May 27', priority:'normal' },
-];
+let ANNOUNCEMENTS = [];
 function saveAnnouncements() {
   localStorage.setItem('sb_announcements', JSON.stringify(ANNOUNCEMENTS));
   syncToServer('announcements', ANNOUNCEMENTS);
@@ -1079,49 +1014,9 @@ function notifyParent(key, data) {
 
 // Listen for settings pushes from the parent (school name, subjects, hours).
 window.addEventListener('message', (event) => {
-  if (!event.data || event.data.type !== 'smp:settingsChanged') return;
+  if (event.origin !== location.origin || event.source !== window.parent || event.data?.type !== 'smp:settingsChanged') return;
   const d = event.data;
-  let changed = false;
-
-  if (d.school_name && SCHOOL.name !== d.school_name) {
-    applySchoolName(d.school_name);
-    changed = true;
-  }
-  if (Array.isArray(d.subjects)) {
-    const currentJSON = JSON.stringify(SUBJECTS);
-    const newJSON = JSON.stringify(d.subjects);
-    if (currentJSON !== newJSON) {
-      SUBJECTS = d.subjects;
-      saveSubjects();
-    }
-  }
-  if (d.weekdays && Array.isArray(d.weekdays)) {
-    const currentJSON = JSON.stringify(SCHOOL.openDays);
-    const newJSON = JSON.stringify(d.weekdays);
-    if (currentJSON !== newJSON) {
-      SCHOOL.openDays = d.weekdays;
-      DAYS = d.weekdays;
-      FULL_DAYS = DAYS.map(day => ({ Mon:'Monday',Tue:'Tuesday',Wed:'Wednesday',Thu:'Thursday',Fri:'Friday',Sat:'Saturday',Sun:'Sunday' }[day] || day));
-      changed = true;
-    }
-  }
-  if (d.operating_start && SCHOOL.operatingStart !== d.operating_start) {
-    SCHOOL.operatingStart = d.operating_start;
-    SCHOOL.shiftStart = d.operating_start;
-    changed = true;
-  }
-  if (d.operating_end && SCHOOL.operatingEnd !== d.operating_end) {
-    SCHOOL.operatingEnd = d.operating_end;
-    SCHOOL.shiftEnd = d.operating_end;
-    changed = true;
-  }
-  if (d.support_email && SCHOOL.email !== d.support_email) {
-    SCHOOL.email = d.support_email;
-    changed = true;
-  }
-  if (changed) {
-    saveSchool();
-  }
+  applyCentreMetadata(d);
   if (Array.isArray(d.el_students)) {
     try { localStorage.setItem('smp_el_cache', JSON.stringify(d.el_students)); } catch(e) {}
   }
@@ -1282,6 +1177,18 @@ function setLoginTab(tab) {
   $('lt-admin').classList.toggle('active', !isStaff);
 }
 
+function setLoginSecretVisible(button, visible) {
+  $(button.dataset.loginSecret).type = visible ? 'text' : 'password';
+  button.textContent = visible ? 'Hide' : 'Show';
+  button.setAttribute('aria-pressed', String(visible));
+  const label = button.dataset.loginSecret === 'staff-pin' ? 'PIN' : 'password';
+  button.setAttribute('aria-label', `${button.textContent} ${label}`);
+}
+
+document.querySelectorAll('[data-login-secret]').forEach(button => {
+  button.addEventListener('click', () => setLoginSecretVisible(button, $(button.dataset.loginSecret).type === 'password'));
+});
+
 function updatePinControls() {
   const input = $('staff-pin');
   input.disabled = !USE_API || !$('ln-sel').value || pinSignInPending;
@@ -1290,6 +1197,7 @@ function updatePinControls() {
 
 function onEmpSelect(focus = true) {
   $('staff-pin').value = '';
+  setLoginSecretVisible(document.querySelector('[data-login-secret="staff-pin"]'), false);
   if (focus) $('pin-err').textContent = '';
   updatePinControls();
   if (focus && !$('staff-pin').disabled) $('staff-pin').focus();
@@ -1328,6 +1236,7 @@ $('staff-pin-login').addEventListener('submit', async event => {
     pinSignInPending = false;
     $('ln-sel').disabled = false;
     $('staff-pin').value = '';
+    setLoginSecretVisible(document.querySelector('[data-login-secret="staff-pin"]'), false);
     updatePinControls();
     if (!CU) $('staff-pin').focus();
   }
@@ -1358,6 +1267,8 @@ async function doAdminLogin() {
       if (data.token) {
         try { localStorage.setItem('sb_jwt', data.token); } catch(e) {}
       }
+      $('ln-pass').value = '';
+      setLoginSecretVisible(document.querySelector('[data-login-secret="ln-pass"]'), false);
       launchApp(data.user);
     } catch {
       $('admin-err').textContent = 'Connection error. Please try again.';
@@ -1372,6 +1283,7 @@ async function launchApp(u) {
   CU = u;
   if (USE_API) {
     await loadDataSnapshot();
+    ANNOUNCEMENTS = await requestStaffPortal('notices').then(result => result.notices).catch(() => []);
   }
   $('login-screen').style.display = 'none';
   $('app-shell').style.display = 'flex';
@@ -1396,6 +1308,8 @@ function doLogout() {
   $('app-shell').style.display = 'none';
   $('login-screen').style.display = 'flex';
   $('ln-email').value = ''; $('ln-pass').value = '';
+  setLoginSecretVisible(document.querySelector('[data-login-secret="ln-pass"]'), false);
+  ANNOUNCEMENTS = [];
   setLoginTab('staff');
   $('ln-sel').value = ''; onEmpSelect();
   $('ln-sel').focus();
@@ -1430,18 +1344,18 @@ function buildSidebar() {
       ${roleBadge(CU.role)}
     </div>`;
 
-  // Nav items — Staff role sees only Clock-In and Schedule
+  // The staff workspace contains the personal schedule and shared announcements.
   const isStaffOnly = !isManager();
   const allItems = [
     { id:'dashboard',     icon:'ti-layout-dashboard', label:'Dashboard',                        staffOk: false },
     { id:'schedule',      icon:'ti-calendar-week',    label: isManager() ? 'Schedule Builder' : 'My Schedule', staffOk: true },
-    { id:'checkin',       icon:'ti-device-mobile',    label:'Clock In / Out',                    staffOk: true, section: isManager() ? '— TIME TRACKING —' : null },
+    { id:'checkin',       icon:'ti-device-mobile',    label:'Clock In / Out',                    staffOk: false, section: isManager() ? '— TIME TRACKING —' : null },
     { id:'timesheets',    icon:'ti-report',           label:'Timesheets',                       staffOk: false, mgr: true },
     { id:'staff',         icon:'ti-users',            label:'Staff Management',                 staffOk: false, mgr: true, section: '— TEAM —' },
     { id:'swapboard',     icon:'ti-arrows-exchange',  label:'Shift Swap Board',                 staffOk: false, mgr: true },
     { id:'requests',      icon:'ti-calendar-off',     label:'Time-Off Requests',                staffOk: false, mgr: true },
     { id:'documents',     icon:'ti-file-certificate', label:'Document Vault',                   staffOk: false, mgr: true },
-    { id:'announcements', icon:'ti-speakerphone',     label:'Announcements',                    staffOk: false, mgr: true, section: '— COMMUNICATIONS —' },
+    { id:'announcements', icon:'ti-speakerphone',     label:'Staff Announcements',              staffOk: true, section: '— COMMUNICATIONS —' },
     { id:'reports',       icon:'ti-chart-bar',        label:'Reports & Analytics',              staffOk: false, mgr: true, section: '— DATA —' },
     { id:'settings',      icon:'ti-settings',         label:'Settings',                         staffOk: false, settings_access: true },
   ].filter(n => {
@@ -1461,7 +1375,7 @@ function buildSidebar() {
     let pendingBadge = '';
     if (n.id === 'requests' && isManager() && REQUESTS.filter(r=>r.status==='pending').length > 0) {
       pendingBadge = `<span class="nav-badge">${REQUESTS.filter(r=>r.status==='pending').length}</span>`;
-    } else if (n.id === 'announcements') {
+    } else if (n.id === 'announcements' && isManager()) {
       const dms = getUnreadMessageCount();
       if (dms > 0) {
         pendingBadge = `<span class="nav-badge" style="background:var(--gold);color:#fff">${dms}</span>`;
@@ -1479,10 +1393,9 @@ function buildSidebar() {
 }
 
 function navigate(pg) {
-  // Staff-only users: only schedule and checkin are permitted
-  if (!isManager() && pg !== 'schedule' && pg !== 'checkin') {
-    toast('Access restricted. Staff can only access My Schedule and Clock In/Out.', 'err');
-    navigate('checkin');
+  if (!CU) return;
+  if (!isManager() && pg !== 'schedule' && pg !== 'announcements') {
+    navigate('schedule');
     return;
   }
   // Settings: only principal_owner or administrator
@@ -1499,10 +1412,11 @@ function navigate(pg) {
     checkin: 'Mobile Check-In / Check-Out', timesheets: 'Timesheets',
     staff: 'Staff Management', requests: 'Time-Off Requests',
     swapboard: 'Shift Swap Board', documents: 'Document Vault',
-    announcements: 'Announcements', reports: 'Reports & Analytics', settings: 'Settings'
+    announcements: 'Staff Announcements', reports: 'Reports & Analytics', settings: 'Settings'
   };
-  const _schoolLabel = SCHOOL?.name || 'SMP After School';
-  $('page-title').innerHTML = `<div style="font-size:10px;font-weight:600;color:var(--tx-3);letter-spacing:.06em;text-transform:uppercase;margin-bottom:1px">${_schoolLabel}</div><div>${titles[pg] || pg}</div>`;
+  const centreName = SCHOOL?.centreName || SCHOOL?.name || 'Kumon';
+  $('page-title').innerHTML = `<div class="school-name-text" style="font-size:10px;font-weight:600;color:var(--tx-3);letter-spacing:.06em;text-transform:uppercase;margin-bottom:1px"></div><div>${titles[pg] || pg}</div>`;
+  $('page-title').firstElementChild.textContent = centreName;
 
   const topbarActions = {
     schedule: isManager() ? `<button class="btn btn-gold" onclick="publishSchedule()"><i class="ti ti-send"></i>${SCHEDULE.published ? 'Re-publish' : 'Publish Schedule'}</button>` : '',
@@ -3807,21 +3721,50 @@ function submitRequest() {
 let COMM_TAB = 'broadcast';
 let ACTIVE_CHAT_UID = null;
 
-function pgAnnouncements() {
+async function requestStaffPortal(endpoint, changes) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = centreSession
+    ? new URLSearchParams(location.search).get('access_token')
+    : localStorage.getItem('sb_jwt');
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const result = await fetch(`${API_BASE}/${endpoint}${centreSession ? '?centre=1' : ''}`, {
+    method: changes ? 'POST' : 'GET',
+    headers,
+    ...(changes && { body: JSON.stringify(changes) }),
+  });
+  const data = await result.json();
+  if (!result.ok) throw new Error(data.error || 'The Staff Portal request could not be completed.');
+  return data;
+}
+
+async function pgAnnouncements() {
+  if (!isManager()) COMM_TAB = 'broadcast';
   $('content-area').innerHTML = `
-    <div class="tab-bar" style="margin-bottom:18px">
+    ${isManager() ? `<div class="tab-bar" style="margin-bottom:18px">
       <div class="tab ${COMM_TAB === 'broadcast' ? 'active' : ''}" onclick="setCommTab('broadcast')"><i class="ti ti-speakerphone"></i> School Announcements</div>
       <div class="tab ${COMM_TAB === 'dm' ? 'active' : ''}" onclick="setCommTab('dm')" style="display:flex;align-items:center;gap:6px">
         <i class="ti ti-message-circle"></i> Direct Messaging
         ${getUnreadMessageCount() > 0 ? `<span style="background:var(--gold);color:#fff;font-size:9.5px;padding:2px 5px;border-radius:10px;font-weight:700;line-height:1">${getUnreadMessageCount()}</span>` : ''}
       </div>
-    </div>
-    <div id="comm-tab-content"></div>
+    </div>` : ''}
+    <div style="margin-bottom:12px"><button class="btn" type="button" onclick="pgAnnouncements()">Refresh announcements</button></div>
+    <div id="comm-tab-content" aria-live="polite"></div>
   `;
   renderCommTab();
+  if (COMM_TAB !== 'broadcast') return;
+  const panel = $('comm-tab-content');
+  try {
+    const { notices } = await requestStaffPortal('notices');
+    if (!panel.isConnected) return;
+    ANNOUNCEMENTS = notices;
+    renderCommTab();
+  } catch (error) {
+    if (panel.isConnected) panel.textContent = error.message;
+  }
 }
 
 function setCommTab(tab) {
+  if (!isManager()) return;
   COMM_TAB = tab;
   pgAnnouncements();
   buildSidebar();
@@ -3839,28 +3782,25 @@ function renderCommTab() {
   if (!container) return;
   
   if (COMM_TAB === 'broadcast') {
-    container.innerHTML = `
-      <div style="max-width:720px; max-height:65vh; overflow-y:auto; padding-right:8px">
-        ${ANNOUNCEMENTS.map(a => {
-          const author = USERS.find(u => u.id === a.from);
-          return `<div class="card ann-card ${a.priority==='high'?'high':''}" style="margin-bottom:14px">
-            <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px">
-              <div style="font-size:15px;font-weight:700;color:${a.priority==='high'?'var(--red)':'var(--tx)'};line-height:1.3">
-                ${a.priority==='high'?'<i class="ti ti-alert-circle" style="color:var(--red);margin-right:6px"></i>':''}${a.title}
-              </div>
-              <div style="font-size:11px;color:var(--tx-3);white-space:nowrap;margin-left:16px;margin-top:2px">${a.date}</div>
-            </div>
-            <div style="font-size:13px;color:var(--tx-2);line-height:1.65;margin-bottom:12px">${a.body}</div>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              ${mkAv(author||{name:'?',av:'?'},22)}
-              <span style="font-size:12px;color:var(--tx-3)">Posted by <strong>${author?.name}</strong> · ${author?.pos}</span>
-              ${a.priority==='high'?'<span class="badge badge-red"><i class="ti ti-alert-triangle"></i> High Priority</span>':''}
-            </div>
-          </div>`;
-        }).join('')}
-        ${ANNOUNCEMENTS.length===0?'<div class="card" style="text-align:center;padding:40px;color:var(--tx-3)">No announcements yet.</div>':''}
-      </div>
-    `;
+    container.replaceChildren();
+    if (!ANNOUNCEMENTS.length) {
+      container.textContent = 'No staff announcements yet.';
+      return;
+    }
+    for (const notice of ANNOUNCEMENTS) {
+      const card = document.createElement('article');
+      card.className = `card ann-card${notice.priority === 'high' ? ' high' : ''}`;
+      card.style.marginBottom = '14px';
+      const title = document.createElement('h3');
+      title.textContent = notice.title;
+      const date = document.createElement('time');
+      date.textContent = notice.date;
+      const message = document.createElement('p');
+      message.className = 'staff-notice-body';
+      message.textContent = notice.body;
+      card.append(title, date, message);
+      container.append(card);
+    }
   } else {
     const chatUsers = USERS.filter(u => u.id !== CU.id && u.active);
     if (!ACTIVE_CHAT_UID && chatUsers.length > 0) {
@@ -4011,14 +3951,24 @@ function showNewAnnouncement() {
     <div class="fg"><label class="fl">Message body</label><textarea class="fc" id="an-body" rows="5" placeholder="Write your message to all staff members…" style="resize:vertical"></textarea></div>
     <div class="fg"><label class="fl">Priority</label>
       <select class="fc" id="an-priority"><option value="normal">Normal</option><option value="high">High Priority (shown in red)</option></select></div>`,
-    `<button class="btn btn-primary" onclick="postAnnouncement()"><i class="ti ti-speakerphone"></i> Post to All Staff</button><button class="btn" onclick="closeModal()">Cancel</button>`);
+    `<button class="btn btn-primary" id="post-staff-notice" onclick="postAnnouncement()"><i class="ti ti-speakerphone"></i> Post to All Staff</button><button class="btn" onclick="closeModal()">Cancel</button>`);
 }
-function postAnnouncement() {
+async function postAnnouncement() {
   const title = $('an-title')?.value.trim(), body = $('an-body')?.value.trim();
-  if (!title||!body) { toast('Title and message are required.','err'); return; }
-  ANNOUNCEMENTS.unshift({ id:Date.now(), from:CU.id, title, body, priority:$('an-priority')?.value||'normal', date: new Date().toLocaleDateString('en-CA',{month:'short',day:'numeric'}) });
-  saveAnnouncements();
-  closeModal(); pgAnnouncements(); toast('Announcement posted to all staff!','ok');
+  if (!title || !body) { toast('Title and message are required.', 'err'); return; }
+  const button = $('post-staff-notice');
+  button.disabled = true;
+  try {
+    await requestStaffPortal('notices', { title, body, priority: $('an-priority').value });
+    closeModal();
+    COMM_TAB = 'broadcast';
+    await pgAnnouncements();
+    toast('Announcement posted to staff.', 'ok');
+  } catch (error) {
+    toast(error.message, 'err');
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -4104,38 +4054,36 @@ function pgReports() {
 // ═══════════════════════════════════════════════════════════════════════════
 // PAGE: SETTINGS
 // ═══════════════════════════════════════════════════════════════════════════
-function saveSchoolInfo() {
+async function saveSchoolInfo() {
   const schoolName = $('set-school-name').value.trim();
   const address = $('set-school-address').value.trim();
   const website = $('set-school-website').value.trim();
   const email = $('set-school-email').value.trim();
   
   if (!schoolName) { toast('School name is required.', 'err'); return; }
-  SCHOOL.name = schoolName;
-  SCHOOL.address = address;
-  SCHOOL.website = website;
-  SCHOOL.email = email;
-  
-  saveSchool();
-  initSchoolName();
-  toast('School information saved successfully!', 'ok');
+  try {
+    await saveSchool({ name: schoolName, address, website, email });
+    toast('School information saved successfully!', 'ok');
+  } catch (error) {
+    toast(error.message, 'err');
+  }
 }
 
-function saveGpsSettings() {
+async function saveGpsSettings() {
   const lat = parseFloat($('set-gps-lat').value);
   const lng = parseFloat($('set-gps-lng').value);
   const radius = parseInt($('set-gps-radius').value);
   
   if (isNaN(lat) || isNaN(lng) || isNaN(radius)) { toast('All coordinates & radius must be valid numbers.', 'err'); return; }
-  SCHOOL.lat = lat;
-  SCHOOL.lng = lng;
-  SCHOOL.radius = radius;
-  
-  saveSchool();
-  toast('GPS Geofence configurations updated!', 'ok');
+  try {
+    await saveSchool({ lat, lng, radius });
+    toast('GPS Geofence configurations updated!', 'ok');
+  } catch (error) {
+    toast(error.message, 'err');
+  }
 }
 
-function saveSchedSettings() {
+async function saveSchedSettings() {
   const threshold = parseFloat($('set-ot-threshold').value);
   if (isNaN(threshold) || threshold <= 0) { toast('Overtime threshold must be a valid number.', 'err'); return; }
   
@@ -4147,9 +4095,12 @@ function saveSchedSettings() {
     return;
   }
   
-  SCHOOL.otThreshold = threshold;
-  SCHOOL.openDays = selectedDays;
-  saveSchool();
+  try {
+    await saveSchool({ otThreshold: threshold, openDays: selectedDays });
+  } catch (error) {
+    toast(error.message, 'err');
+    return;
+  }
   
   // Re-derive DAYS and FULL_DAYS
   DAYS = SCHOOL.openDays;
@@ -4179,7 +4130,7 @@ function pgSettings() {
       <div>
         <div class="card" style="margin-bottom:16px">
           <div class="sec-hd" style="margin-bottom:14px"><div class="sec-title"><i class="ti ti-building" style="color:var(--gold);font-size:16px"></i> School Information</div></div>
-          <div class="fg"><label class="fl">School name</label><input class="fc" id="set-school-name" value="${SCHOOL.name || 'Greenfield Academy'}"></div>
+          <div class="fg"><label class="fl" for="set-school-name">School name</label><input class="fc" id="set-school-name"></div>
           <div class="fg"><label class="fl">Street address</label><input class="fc" id="set-school-address" value="${SCHOOL.address}"></div>
           <div class="fg"><label class="fl">School website</label><input class="fc" id="set-school-website" value="${SCHOOL.website || 'www.greenfieldacademy.edu'}"></div>
           <div class="fg"><label class="fl">Admin contact email</label><input class="fc" id="set-school-email" value="${SCHOOL.email || 'admin@greenfield.edu'}" type="email"></div>
@@ -4303,6 +4254,7 @@ function pgSettings() {
         </div>
       </div>
     </div>`;
+  $('set-school-name').value = SCHOOL.centreName || SCHOOL.name || '';
   renderSettingsSubjects();
 }
 
