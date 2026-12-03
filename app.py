@@ -4576,6 +4576,38 @@ class Handler(SimpleHTTPRequestHandler):
                 self.read_staffbase_profile(staff_profile.group(1))
             return True
 
+        if parsed.path == "/api/staffbase/session":
+            if parse_qs(parsed.query).get("centre") == ["1"]:
+                if not self.require_auth() or not self.require_permission("manage_staff"):
+                    return True
+                access = self.auth_access
+                email = access.get("email") or ""
+                name = access.get("display_name") or email
+                roles = {"Owner": "principal_owner", "Admin": "administrator", "Office Manager": "office_manager"}
+                self.send_json({"user": {
+                    "id": email, "name": name, "email": email,
+                    "role": roles[normalize_role(access.get("role"))],
+                    "pos": access["role"], "dept": "Administration",
+                    "av": "".join(word[0] for word in name.split()).upper()[:2],
+                }})
+                return True
+            if not self.require_staffbase_auth():
+                return True
+            try:
+                with db() as conn:
+                    table, condition, scope = self.staffbase_profile_scope(conn, self.staff_id)
+                    row = execute(conn, f"""
+                        SELECT id, staff_name, email, role, subject, role_title, active
+                        FROM {table} WHERE {condition} AND active
+                        """, scope).fetchone()
+            except (TypeError, ValueError):
+                row = None
+            if row is None:
+                self.send_json({"error": "Your staff session is no longer available. Sign in again."}, 401)
+            else:
+                self.send_json({"user": staff_portal_profile(row)})
+            return True
+
         # ── GET staffbase data snapshot ──
         if parsed.path == "/api/data" or parsed.path == "/api/staffbase/data":
             staff_id = self.get_staffbase_actor()
@@ -5380,7 +5412,7 @@ class Handler(SimpleHTTPRequestHandler):
                     return True
                 
                 # Sign JWT token
-                token = sign_jwt({"staffId": d["id"]})
+                token = sign_jwt({"staffId": str(d["id"])})
                 self.send_json({
                     "token": token,
                     "id": d["id"],
@@ -5400,24 +5432,24 @@ class Handler(SimpleHTTPRequestHandler):
             payload = self.read_json()
             staff_id = payload.get("staffId")
             pin = str(payload.get("pin", "")).strip()
-            if not staff_id or not pin:
-                self.send_json({"error": "Missing staffId or pin"}, 400)
+            if not staff_id or not re.fullmatch(r"[0-9]{4}", pin):
+                self.send_json({"error": "Choose your name and enter your four-digit PIN."}, 400)
                 return True
-            with db() as conn:
-                if PG_MODE:
-                    row = conn.execute("SELECT * FROM public.staff_members WHERE id=%s AND active=true LIMIT 1", (staff_id,)).fetchone()
-                else:
-                    row = conn.execute("SELECT * FROM staff_members WHERE id=? AND active=1 LIMIT 1", (int(staff_id),)).fetchone()
-                if not row:
-                    self.send_json({"error": "Staff member not found"}, 404)
-                    return True
-                
-                d = rowdict(row)
-                if not verify_staff_pin(pin, d.get("pin"), d.get("pin_hash")):
-                    self.send_json({"error": "Incorrect PIN"}, 401)
-                    return True
-                token = sign_jwt({"staffId": d["id"]})
-                self.send_json({"ok": True, "token": token, "user": desktop_staff_row(row)})
+            try:
+                with db() as conn:
+                    table, condition, scope = self.staffbase_profile_scope(conn, staff_id)
+                    row = execute(conn, f"SELECT * FROM {table} WHERE {condition} AND active", scope).fetchone()
+            except (TypeError, ValueError):
+                row = None
+            if row is None:
+                self.send_json({"error": "Staff account is unavailable."}, 404)
+                return True
+            d = rowdict(row)
+            if not verify_staff_pin(pin, d.get("pin"), d.get("pin_hash")):
+                self.send_json({"error": "Incorrect PIN"}, 401)
+                return True
+            token = sign_jwt({"staffId": str(d["id"])})
+            self.send_json({"ok": True, "token": token, "user": staff_portal_profile(row)})
             return True
 
         # ── POST staff base password auth (desktop admin/manager) ──
@@ -5476,7 +5508,7 @@ class Handler(SimpleHTTPRequestHandler):
                     self.send_json({"error": "Invalid credentials"}, 401)
                     return True
                 
-                token = sign_jwt({"staffId": d["id"]})
+                token = sign_jwt({"staffId": str(d["id"])})
                 self.send_json({"ok": True, "token": token, "user": desktop_staff_row(row)})
             return True
 

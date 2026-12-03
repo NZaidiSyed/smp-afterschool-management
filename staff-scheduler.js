@@ -10,8 +10,9 @@
   const summary=s=>`${s.day} · ${s.start}–${s.end} · ${s.kind}`;
   const setMessage=(text,error=false)=>{$('message').textContent=text;$('message').className=error?'error':'success';};
   let switchedAccount=false;
+  const staffSessionRequired=new URLSearchParams(location.search).get('staff_session')==='1';
   function sessionToken(){
-    if(switchedAccount)return localStorage.getItem('sb_jwt')||'';
+    if(switchedAccount||staffSessionRequired)return localStorage.getItem('sb_jwt')||'';
     // Reuse the authenticated centre session when embedded in Staff Administration.
     try { const token=new URLSearchParams(parent.location.search).get('access_token');if(token)return token; } catch {}
     const staffToken=localStorage.getItem('sb_jwt');if(staffToken)return staffToken;
@@ -19,6 +20,7 @@
   }
   async function api(path,payload){
     const headers={'Content-Type':'application/json'},token=sessionToken();if(token)headers.Authorization='Bearer '+token;
+    if(staffSessionRequired&&!token)throw Error('Your staff session has ended. Sign in with your PIN to open My Schedule.');
     const response=await fetch('/api/scheduling'+path,{method:payload?'POST':'GET',headers,body:payload?JSON.stringify(payload):undefined,signal:AbortSignal.timeout(20000)});
     const result=await response.json();if(!response.ok)throw Object.assign(new Error(result.error||'Request failed'),{status:response.status});return result;
   }
@@ -35,7 +37,10 @@
   function render(){
     $('uatNote').hidden=!data.uat;$('loginOpen').hidden=window.parent!==window;$('workspaceLabel').textContent='STAFF ADMINISTRATION'+(data.uat?' · LOCAL UAT':'');
     document.body.dataset.schedulerRole=data.actor.manager?'manager':'staff';
-    $('actor').textContent=data.actor.name+' · '+(data.actor.manager?'Manager':'Staff');
+    $('scheduleTitle').textContent = data.actor.manager ? 'Schedule Builder' : 'My Schedule';
+    $('scheduleIntro').textContent = data.actor.manager ? 'Plan and publish the weekly schedule.' : 'View your published shifts and manage your availability.';
+    $('scheduleEditHint').hidden = !data.actor.manager;
+    $('actor').textContent = (data.staff.find(person=>person.id===data.actor.staff_id)?.name || data.actor.name)+' · '+(data.actor.manager?'Manager':'Staff');
     $('weekStatus').innerHTML=`<span class="badge ${data.has_unpublished_changes||dirty?'warning':''}">${data.actor.manager?(dirty?'Unsaved local edits':data.has_unpublished_changes?'Draft changes pending publication':'Saved'):'Published schedule'}</span><span>Draft revision ${data.actor.manager?data.revision:'—'}</span><span>Published revision ${data.published_revision||'none'}</span><span>${rows.length} shifts · ${(rows.reduce((a,s)=>a+(time(s.end)-time(s.start)-s.break_minutes)/60,0)).toFixed(1)} paid hours</span>`;
     $('issues').innerHTML=data.actor.manager?issues(data.checks):'';
     renderGrid();

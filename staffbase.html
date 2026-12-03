@@ -200,19 +200,22 @@ img{display:block;max-width:100%}
 /* Divider */
 .divider{height:1px;background:var(--bdr);margin:14px 0}
 /* ═══ LOGIN ══════════════════════════════════════════════════════════════════ */
-#login-screen{position:fixed;inset:0;background:linear-gradient(140deg,#071424 0%,#0f2540 50%,#1a3558 100%);display:flex;align-items:center;justify-content:center;z-index:9999;padding:20px}
+#login-screen{position:fixed;inset:0;background:linear-gradient(140deg,#071424 0%,#0f2540 50%,#1a3558 100%);display:flex;justify-content:center;align-items:safe center;overflow:auto;z-index:9999;padding:20px}
 .login-card{width:100%;max-width:460px}
 .login-panel{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:var(--r20);overflow:hidden;backdrop-filter:blur(16px)}
 .login-tab-bar{display:grid;grid-template-columns:1fr 1fr;border-bottom:1px solid rgba(255,255,255,.1)}
 .login-tab{padding:14px;border:none;border-bottom:2px solid transparent;background:transparent;font-family:var(--font);font-size:13px;cursor:pointer;transition:all .2s;color:rgba(255,255,255,.4)}
 .login-tab.active{color:#f5c97a;border-bottom-color:var(--gold);background:rgba(224,136,32,.1)}
 .login-body{padding:26px}
-.pin-display{font-size:34px;letter-spacing:14px;color:#fff;text-align:center;min-height:46px;margin:12px 0;font-weight:300}
-.numpad{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;max-width:230px;margin:0 auto 14px}
-.numpad-btn{padding:13px;border-radius:var(--r10);border:1.5px solid rgba(255,255,255,.14);background:rgba(255,255,255,.07);color:#fff;font-size:16px;font-weight:500;cursor:pointer;font-family:var(--font);transition:all .12s;text-align:center}
-.numpad-btn:hover{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.25)}
-.numpad-btn:active{transform:scale(.94)}
-.numpad-btn.clr{background:rgba(192,43,28,.25);border-color:rgba(192,43,28,.35)}
+.staff-pin-field{color:#fff;background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.3);font-size:16px;min-height:48px}
+.staff-pin-field option{color:var(--navy);background:#fff}
+#staff-pin-login button{width:100%;min-height:48px;justify-content:center}
+#pin-err{color:#fca5a5;font-size:13px;min-height:20px;margin:8px 0}
+#staff-sign-out{white-space:nowrap;min-height:44px}
+@media(max-width:480px){
+  .login-body{padding:18px}
+  .topbar-school,#live-clock{display:none}
+}
 
 /* ═══ MOBILE APP SPECIFIC ════════════════════════════════════════════════════ */
 .mob-emp-row {
@@ -484,20 +487,20 @@ img{display:block;max-width:100%}
       <div class="login-body">
         <!-- Staff PIN tab -->
         <div id="tab-staff-panel">
-          <div class="fg">
-            <label class="fl" style="color:rgba(255,255,255,.4)">Your name</label>
-            <select class="fc" id="ln-sel" onchange="onEmpSelect()" style="background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.15);color:#fff">
-              <option value="">— Select your name —</option>
-            </select>
-          </div>
-          <div id="pin-section" style="display:none">
-            <div id="selected-emp-info" style="display:flex;align-items:center;gap:10px;background:rgba(255,255,255,.07);border-radius:var(--r10);padding:10px 13px;margin-bottom:16px"></div>
-            <div style="font-size:12px;color:rgba(255,255,255,.5);text-align:center;margin-bottom:8px">Enter your 4-digit PIN</div>
-            <div class="pin-display" id="pin-display">○○○○</div>
-            <div class="numpad" id="numpad"></div>
-            <div id="pin-err" style="color:#f87171;font-size:12px;text-align:center;min-height:18px;margin-bottom:8px"></div>
-            <button class="btn-xl btn-gold" id="pin-btn" onclick="doStaffLogin()" disabled style="width:100%;justify-content:center">Sign In →</button>
-          </div>
+          <form id="staff-pin-login">
+            <div class="fg">
+              <label class="fl" for="ln-sel" style="color:#fff">Your name</label>
+              <select class="fc staff-pin-field" id="ln-sel" required onchange="onEmpSelect()">
+                <option value="">Loading staff accounts…</option>
+              </select>
+            </div>
+            <div class="fg">
+              <label class="fl" for="staff-pin" style="color:#fff">4-digit PIN</label>
+              <input class="fc staff-pin-field" id="staff-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required disabled aria-describedby="pin-err">
+            </div>
+            <p id="pin-err" role="status" aria-live="polite"></p>
+            <button class="btn-xl btn-gold" id="pin-btn" type="submit" disabled>Sign In</button>
+          </form>
         </div>
         <!-- Admin tab -->
         <div id="tab-admin-panel" style="display:none">
@@ -505,20 +508,11 @@ img{display:block;max-width:100%}
           <div class="fg"><label class="fl" style="color:rgba(255,255,255,.4)">Password</label><input type="password" class="fc" id="ln-pass" placeholder="••••••••" onkeydown="if(event.key==='Enter')doAdminLogin()" style="background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.15);color:#fff"></div>
           <div id="admin-err" style="color:#f87171;font-size:12px;margin-bottom:8px;min-height:18px"></div>
           <button class="btn-xl btn-gold" onclick="doAdminLogin()" style="width:100%;justify-content:center">Sign In →</button>
-          <div style="text-align:center;font-size:11px;color:rgba(255,255,255,.3);margin-top:12px">
-            Admin demo password: <code style="color:rgba(255,255,255,.55);background:rgba(255,255,255,.08);padding:2px 6px;border-radius:4px">school2026</code>
-          </div>
-          <div style="margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,.08)">
-            <div style="font-size:11px;color:rgba(255,255,255,.35);margin-bottom:8px;text-align:center">Quick demo logins</div>
-            <div style="display:grid;grid-template-columns:1fr;gap:6px">
-              <button onclick="quickLogin('sarah@smp.edu','school2026')" style="padding:7px;border-radius:8px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.06);color:rgba(255,255,255,.6);font-size:11px;cursor:pointer;font-family:var(--font)">👑 Sarah Chen — Lead Instructor (Manager)</button>
-            </div>
-          </div>
         </div>
       </div>
     </div>
     <div style="text-align:center;margin-top:18px;font-size:11px;color:rgba(255,255,255,.2)">
-      StaffBase v2.0 · <span class="school-name-text">SMP After School</span> · Secure Staff Portal · All logins encrypted
+      <span class="school-name-text">SMP After School</span> · Staff Portal
     </div>
   </div>
 </div>
@@ -554,6 +548,7 @@ img{display:block;max-width:100%}
         <span class="topbar-school school-name-text" id="topbar-school-label">SMP After School</span>
       </div>
       <div class="topbar-right">
+        <button class="btn btn-sm" id="staff-sign-out" type="button" onclick="doLogout()">Sign Out</button>
         <div class="live-clock" id="live-clock"></div>
         <div id="topbar-actions"></div>
       </div>
@@ -579,6 +574,8 @@ if (!SCHOOL.lat || SCHOOL.lat < 49 || SCHOOL.lat > 53 || SCHOOL.lng > -110 || SC
 if (!SCHOOL.openDays) SCHOOL.openDays = ['Tue','Wed','Thu','Fri','Sat'];
 const API_BASE = '/api/staffbase';
 let USE_API = false;
+let centreSession = false;
+let pinSignInPending = false;
 
 let currentScheduleView = 'shifts';
 let activeTeacherDay = 'Tue';
@@ -726,7 +723,8 @@ async function loadDataSnapshot() {
     const data = await dataRes.json();
 
     if (data.school && Object.keys(data.school).length) SCHOOL = data.school;
-    if (Array.isArray(data.users) && data.users.length) USERS = data.users;
+    if (!Array.isArray(data.users)) throw new Error("Staff accounts could not be loaded.");
+    USERS = data.users;
     if (Array.isArray(data.subjects) && data.subjects.length) SUBJECTS = data.subjects;
     if (data.schedule && Object.keys(data.schedule).length) SCHEDULE = data.schedule;
     if (Array.isArray(data.requests)) REQUESTS = data.requests;
@@ -747,7 +745,9 @@ async function loadDataSnapshot() {
     }
   } catch (e) {
     console.error("Error loading data snapshot:", e);
+    return false;
   }
+  return true;
 }
 
 async function probeServerAndLoadData() {
@@ -771,7 +771,7 @@ async function probeServerAndLoadData() {
     if (health.status === 'ok') {
       console.log("Supabase Database Connected ✓");
       USE_API = true;
-      await loadDataSnapshot();
+      if (!await loadDataSnapshot()) throw new Error("Staff accounts could not be loaded.");
     } else {
       throw new Error("Health status not ok");
     }
@@ -798,10 +798,9 @@ async function probeServerAndLoadData() {
   await applySystemMetadata();
   initSchoolName();
   renderConnectionBadge();
-  if (typeof initLogin === 'function') initLogin();
-  if (typeof checkAutoLogin === 'function') checkAutoLogin();
+  initLogin();
+  if (!CU) await checkAutoLogin();
 }
-probeServerAndLoadData();
 
 function renderConnectionBadge() {
   const badge = $('db-connection-badge');
@@ -993,49 +992,33 @@ function saveUsers() {
   notifyParent('sb_users', USERS);
 }
 
-function checkAutoLogin() {
-  // 1. Restore saved session from previous login (survives page refresh)
+async function checkAutoLogin() {
+  if (!USE_API) return;
+  const centre = window.parent !== window && new URLSearchParams(location.search).has('auto_email');
+  const token = centre ? new URLSearchParams(location.search).get('access_token') : localStorage.getItem('sb_jwt');
+  if (!centre && !token) return;
   try {
-    const saved = JSON.parse(localStorage.getItem('sb_session') || 'null');
-    if (saved && saved.id) {
-      // Refresh the user object from USERS in case it changed since last login
-      const fresh = USERS.find(u => String(u.id) === String(saved.id));
-      launchApp(fresh || saved);
-      return true;
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const response = await fetch(`${API_BASE}/session${centre ? '?centre=1' : ''}`, { headers });
+    if (!response.ok) {
+      if (!centre && [401, 403].includes(response.status)) {
+        localStorage.removeItem('sb_session');
+        localStorage.removeItem('sb_jwt');
+        $('pin-err').textContent = 'Your session expired. Sign in again.';
+      }
+      return;
     }
-  } catch(e) {}
-
-  // 2. URL-param auto-login (e.g. from parent iframe)
-  const params = new URLSearchParams(window.location.search);
-  const autoEmail = params.get('auto_email');
-  const autoName = params.get('auto_name');
-  const autoRole = params.get('auto_role');
-  
-  if (autoEmail) {
-    let u = USERS.find(x => x.email && x.email.toLowerCase() === autoEmail.toLowerCase());
-    if (!u) {
-      u = {
-        id: Date.now(),
-        name: autoName || autoEmail.split('@')[0],
-        email: autoEmail.toLowerCase(),
-        role: autoRole || 'office_manager',
-        dept: 'Administration',
-        pin: '0000',
-        password: 'school2026',
-        phone: '',
-        pos: autoRole === 'administrator' ? 'Administrator' : autoRole === 'principal_owner' ? 'Principal/Owner' : autoRole === 'office_manager' ? 'Office Manager' : autoRole === 'office_assistant' ? 'Office Assistant' : 'Staff',
-        av: (autoName || autoEmail).split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2),
-        active: true
-      };
-      USERS.push(u);
-      saveUsers();
+    const { user } = await response.json();
+    centreSession = centre;
+    if (centre) {
+      const member = USERS.find(staff => staff.email?.toLowerCase() === user.email.toLowerCase());
+      if (member) user.id = member.id;
     }
-    launchApp(u);
-    return true;
+    await launchApp(user);
+  } catch {
+    $('pin-err').textContent = 'Could not reconnect. Try signing in again.';
   }
-  return false;
 }
-
 
 function saveSchedule() {
   localStorage.setItem('sb_schedule', JSON.stringify(SCHEDULE));
@@ -1172,8 +1155,6 @@ function saveTsApprovals() {
 }
 
 let CU = null; // current user
-let PIN_BUF = '';
-let PIN_EMP_ID = null;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // HELPERS
@@ -1279,25 +1260,18 @@ function closeModal() { const m = $('modal-root'); if (m) m.remove(); }
 // ═══════════════════════════════════════════════════════════════════════════
 // LOGIN
 // ═══════════════════════════════════════════════════════════════════════════
-// Build staff select + numpad
+// Staff account picker and PIN form
 function initLogin() {
-  const staffUsers = USERS.filter(u => u.role === 'staff' || u.role === 'office_assistant');
-  const sel = $('ln-sel');
-  if (!sel) return;
-  sel.innerHTML = '<option value="">— Select your name —</option>';
-  staffUsers.forEach(u => { const o = new Option(`${u.name} — ${u.pos}`, u.id); sel.appendChild(o); });
-
-  const np = $('numpad');
-  if (np) {
-    np.innerHTML = '';
-    ['1','2','3','4','5','6','7','8','9','CLR','0','⌫'].forEach(k => {
-      const b = document.createElement('button');
-      b.className = 'numpad-btn' + (k === 'CLR' ? ' clr' : '');
-      b.textContent = k;
-      b.addEventListener('click', () => handlePin(k));
-      np.appendChild(b);
-    });
-  }
+  const selector = $('ln-sel');
+  const selected = selector.value;
+  const staff = USE_API ? USERS.filter(user => user.active && ['staff', 'office_assistant'].includes(user.role)) : [];
+  selector.replaceChildren(new Option('Select your name', ''));
+  for (const user of staff) selector.add(new Option(user.name, user.id));
+  selector.value = selected;
+  selector.disabled = !staff.length;
+  onEmpSelect(false);
+  if (!USE_API) $('pin-err').textContent = 'Staff sign-in is unavailable. Reload the page to try again.';
+  else if (!staff.length) $('pin-err').textContent = 'No active staff accounts are available. Contact your administrator.';
 }
 
 function setLoginTab(tab) {
@@ -1308,70 +1282,56 @@ function setLoginTab(tab) {
   $('lt-admin').classList.toggle('active', !isStaff);
 }
 
-function onEmpSelect() {
-  const uid = parseInt($('ln-sel').value);
-  const u = USERS.find(x => x.id === uid);
-  PIN_EMP_ID = uid || null;
-  PIN_BUF = '';
-  updatePinDisplay();
+function updatePinControls() {
+  const input = $('staff-pin');
+  input.disabled = !USE_API || !$('ln-sel').value || pinSignInPending;
+  $('pin-btn').disabled = input.disabled || !/^[0-9]{4}$/.test(input.value);
+}
+
+function onEmpSelect(focus = true) {
+  $('staff-pin').value = '';
+  if (focus) $('pin-err').textContent = '';
+  updatePinControls();
+  if (focus && !$('staff-pin').disabled) $('staff-pin').focus();
+}
+
+$('staff-pin').addEventListener('input', () => {
+  const input = $('staff-pin');
+  input.value = input.value.replace(/[^0-9]/g, '').slice(0, 4);
   $('pin-err').textContent = '';
-  $('pin-section').style.display = u ? '' : 'none';
-  if (u) {
-    $('selected-emp-info').innerHTML = `
-      ${mkAv(u, 38)}
-      <div><div style="font-weight:600;font-size:13px;color:#fff">${u.name}</div>
-      <div style="font-size:11px;color:rgba(255,255,255,.5)">${u.pos} · ${u.dept}</div></div>`;
+  updatePinControls();
+});
+$('staff-pin-login').addEventListener('submit', async event => {
+  event.preventDefault();
+  const staffId = $('ln-sel').value;
+  const pin = $('staff-pin').value;
+  if (pinSignInPending || !USE_API || !staffId || !/^[0-9]{4}$/.test(pin)) return;
+  pinSignInPending = true;
+  $('ln-sel').disabled = true;
+  updatePinControls();
+  $('pin-err').textContent = 'Signing in…';
+  try {
+    const response = await fetch(`${API_BASE}/auth/pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ staffId, pin }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.token || !data.user) throw new Error(data.error || 'Sign-in failed. Try again.');
+    localStorage.setItem('sb_jwt', data.token);
+    centreSession = false;
+    $('pin-err').textContent = '';
+    await launchApp(data.user);
+  } catch (error) {
+    $('pin-err').textContent = error.message || 'Could not connect. Try again.';
+  } finally {
+    pinSignInPending = false;
+    $('ln-sel').disabled = false;
+    $('staff-pin').value = '';
+    updatePinControls();
+    if (!CU) $('staff-pin').focus();
   }
-}
-
-function handlePin(k) {
-  if (k === 'CLR') PIN_BUF = '';
-  else if (k === '⌫') PIN_BUF = PIN_BUF.slice(0, -1);
-  else if (PIN_BUF.length < 4) PIN_BUF += k;
-  updatePinDisplay();
-  $('pin-err').textContent = '';
-  $('pin-btn').disabled = PIN_BUF.length !== 4;
-  if (PIN_BUF.length === 4) setTimeout(doStaffLogin, 120);
-}
-
-function updatePinDisplay() {
-  $('pin-display').textContent = '●'.repeat(PIN_BUF.length) + '○'.repeat(4 - PIN_BUF.length);
-}
-
-async function doStaffLogin() {
-  const u = USERS.find(x => x.id === PIN_EMP_ID);
-  if (!u) { $('pin-err').textContent = 'Please select your name first.'; return; }
-  
-  if (USE_API) {
-    $('pin-err').textContent = 'Verifying…';
-    try {
-      const r = await fetch(`${API_BASE}/auth/pin`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ staffId: PIN_EMP_ID, pin: PIN_BUF })
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        $('pin-err').textContent = data.error || 'Incorrect PIN. Please try again.';
-        PIN_BUF = ''; updatePinDisplay(); $('pin-btn').disabled = true;
-        return;
-      }
-      if (data.token) {
-        try { localStorage.setItem('sb_jwt', data.token); } catch(e) {}
-      }
-      launchApp({ ...u, ...data.user });
-    } catch {
-      $('pin-err').textContent = 'Connection error. Please try again.';
-    }
-    return;
-  }
-  
-  if (u.pin !== PIN_BUF) {
-    $('pin-err').textContent = 'Incorrect PIN. Please try again.';
-    PIN_BUF = ''; updatePinDisplay(); $('pin-btn').disabled = true; return;
-  }
-  launchApp(u);
-}
+});
 
 async function doAdminLogin() {
   const email = $('ln-email').value.trim();
@@ -1405,46 +1365,11 @@ async function doAdminLogin() {
     return;
   }
   
-  const u = USERS.find(x => x.email && x.email.toLowerCase() === email.toLowerCase());
-  if (!u) {
-    $('admin-err').textContent = 'Account with this email does not exist.';
-    return;
-  }
-  if (u.role === 'staff' || u.role === 'office_assistant') {
-    $('admin-err').textContent = 'Access Denied: Please use the PIN Pad tab to log in as Staff.';
-    return;
-  }
-  const correctPass = u.password || 'school2026';
-  if (pass !== correctPass) {
-    $('admin-err').textContent = 'Incorrect password.';
-    return;
-  }
-  launchApp(u);
-}
-
-function quickLogin(email, password) {
-  $('ln-email').value = email;
-  if (USE_API) {
-    $('ln-pass').value = password || 'school2026';
-  } else {
-    const u = USERS.find(x => x.email && x.email.toLowerCase() === email.toLowerCase());
-    $('ln-pass').value = u ? (u.password || 'school2026') : 'school2026';
-  }
-  doAdminLogin();
-}
-function staffQuickLogin(uid) {
-  setLoginTab('staff');
-  $('ln-sel').value = uid; onEmpSelect();
-  if (USE_API) {
-    // In API mode, PIN is not stored locally — prompt user to enter PIN manually
-    toast('Please enter your PIN on the pad.', 'info'); return;
-  }
-  setTimeout(() => { PIN_BUF = USERS.find(u=>u.id===uid)?.pin||''; updatePinDisplay(); doStaffLogin(); }, 100);
+  $('admin-err').textContent = 'Sign-in is unavailable. Reload the page to try again.';
 }
 
 async function launchApp(u) {
   CU = u;
-  try { localStorage.setItem('sb_session', JSON.stringify(u)); } catch(e) {}
   if (USE_API) {
     await loadDataSnapshot();
   }
@@ -1459,16 +1384,27 @@ async function launchApp(u) {
 }
 
 function doLogout() {
-  CU = null; PIN_BUF = ''; PIN_EMP_ID = null;
+  const returnToCentre = centreSession;
+  centreSession = false;
+  CU = null;
+  clearInterval(clockTimer);
   ACTIVE_CHAT_UID = null;
   COMM_TAB = 'broadcast';
   try { localStorage.removeItem('sb_session'); localStorage.removeItem('sb_jwt'); } catch(e) {}
+  $('content-area').replaceChildren();
+  $('sidebar').classList.remove('open');
   $('app-shell').style.display = 'none';
   $('login-screen').style.display = 'flex';
   $('ln-email').value = ''; $('ln-pass').value = '';
+  setLoginTab('staff');
   $('ln-sel').value = ''; onEmpSelect();
-  window.parent.postMessage({ type: 'logout' }, '*');
+  $('ln-sel').focus();
+  if (returnToCentre && window.parent !== window) window.parent.postMessage({ type: 'logout' }, location.origin);
 }
+
+window.addEventListener('storage', event => {
+  if (event.key === 'sb_jwt' && !event.newValue && CU && !centreSession) doLogout();
+});
 
 function toggleMyPin(btn) {
   const el = $('my-pin-code');
@@ -1499,7 +1435,7 @@ function buildSidebar() {
   const allItems = [
     { id:'dashboard',     icon:'ti-layout-dashboard', label:'Dashboard',                        staffOk: false },
     { id:'schedule',      icon:'ti-calendar-week',    label: isManager() ? 'Schedule Builder' : 'My Schedule', staffOk: true },
-    { id:'checkin',       icon:'ti-device-mobile',    label:'Mobile Check-In',                  staffOk: true, section: isManager() ? '— TIME TRACKING —' : null },
+    { id:'checkin',       icon:'ti-device-mobile',    label:'Clock In / Out',                    staffOk: true, section: isManager() ? '— TIME TRACKING —' : null },
     { id:'timesheets',    icon:'ti-report',           label:'Timesheets',                       staffOk: false, mgr: true },
     { id:'staff',         icon:'ti-users',            label:'Staff Management',                 staffOk: false, mgr: true, section: '— TEAM —' },
     { id:'swapboard',     icon:'ti-arrows-exchange',  label:'Shift Swap Board',                 staffOk: false, mgr: true },
@@ -1588,9 +1524,12 @@ function toggleSidebar() { $('sidebar').classList.toggle('open'); }
 // ═══════════════════════════════════════════════════════════════════════════
 // CLOCK
 // ═══════════════════════════════════════════════════════════════════════════
+let clockTimer;
 function startClock() {
-  const tick = () => { const el = $('live-clock'); if (el) el.textContent = fmtTimeSec(new Date()); };
-  tick(); setInterval(tick, 1000);
+  const tick = () => { $('live-clock').textContent = fmtTimeSec(new Date()); };
+  tick();
+  clearInterval(clockTimer);
+  clockTimer = setInterval(tick, 1000);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1970,7 +1909,8 @@ function autoPopulateEL() {
 function pgSchedule() {
   if (currentScheduleView !== 'teachers' || !isManager()) {
     $('topbar-actions').innerHTML = isManager() ? '<button class="btn" onclick="setScheduleView(\'teachers\')">Teacher Daily Schedule</button>' : '';
-    $('content-area').innerHTML = '<iframe title="Schedule Builder" src="staff-scheduler.html" style="width:100%;height:calc(100vh - 125px);border:0;border-radius:12px"></iframe>';
+    const staffSession = !centreSession && USE_API;
+    $('content-area').innerHTML = `<iframe title="${isManager() ? 'Schedule Builder' : 'My Schedule'}" src="staff-scheduler.html${staffSession ? '?staff_session=1' : ''}" style="width:100%;height:calc(100vh - 125px);border:0;border-radius:12px"></iframe>`;
     return;
   }
   if (isManager()) {
@@ -4418,6 +4358,8 @@ document.addEventListener('click', (e) => {
     }
   }
 });
+
+probeServerAndLoadData();
 
 // Register Service Worker for PWA
 if ('serviceWorker' in navigator) {
