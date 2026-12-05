@@ -4094,7 +4094,7 @@ def dashboard(conn, current_month="May-26"):
     discontinued = [row for row in enrolled if statuses[str(row["id"])] == "D"]
     active_ids = {str(row["id"]) for row in active}
     names = Counter(" ".join(row["student_name"].lower().split()) for row in active if row["student_name"].strip())
-    follow_up_due = today >= month_start + timedelta(days=5)
+    month_started = today >= month_start
     last_13 = recent_months(current_month, 13)
     monthly_totals = []
     for month in last_13:
@@ -4108,7 +4108,7 @@ def dashboard(conn, current_month="May-26"):
     by_method = {}
     unpaid = []
     for row in rows:
-        collected = row["months"].get(current_month, 0)
+        collected = float(row["months"].get(current_month, 0) or 0)
         is_active = str(row["id"]) in active_ids
         if not is_active and not collected:
             continue
@@ -4126,13 +4126,14 @@ def dashboard(conn, current_month="May-26"):
             fee = float(row["std_monthly_fee"] or 0)
             mix["student_count"] += 1
             mix["expected_revenue"] += fee
-            if follow_up_due and fee > 0 and collected <= 0:
-                mix["outstanding_balance"] += fee
+            remaining_balance = round(max(0.0, fee - collected), 2)
+            if month_started and remaining_balance > 0:
+                mix["outstanding_balance"] += remaining_balance
                 unpaid.append({
                     "student_name": row["student_name"],
                     "parent_guardian": row["parent_guardian"],
                     "subjects": row["subjects"],
-                    "balance": fee,
+                    "balance": remaining_balance,
                 })
     subject_breakdown = {}
     for row in active:

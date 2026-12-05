@@ -1,0 +1,71 @@
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import app
+
+
+class FirstOfMonth(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = cls(2026, 12, 1, 12)
+        return value.replace(tzinfo=tz) if tz else value
+
+
+def fee_row(student_id, name, status, payment_method, fee, collected):
+    return {
+        "id": str(student_id),
+        "student_name": name,
+        "parent_guardian": f"{name} Parent",
+        "subjects": "Math",
+        "status": status,
+        "enrol_date": "2026-12-01",
+        "payment_method": payment_method,
+        "std_monthly_fee": fee,
+        "months": {"Dec-26": collected},
+    }
+
+
+class DashboardOutstandingTests(unittest.TestCase):
+    def dashboard_with_rows(self, rows, month="Dec-26"):
+        with (
+            patch("app.datetime", FirstOfMonth),
+            patch("app.fee_tracker", return_value=rows),
+            patch("app.current_branch_id", return_value="test-branch"),
+            patch("app.centre_timezone", return_value=timezone.utc),
+            patch("app.get_status_changes", return_value=[]),
+            patch("app.recent_months", return_value=[month]),
+        ):
+            return app.dashboard(object(), month)
+
+    def test_outstanding_starts_on_first_and_includes_partial_unpaid_balances(self):
+        rows = [
+            fee_row(1, "Partial PAD", "C", "PAD", 100, 40),
+            fee_row(2, "Unpaid Card", "C", "Credit Card", 80, 0),
+            fee_row(3, "Paid Cash", "C", "Cash", 50, 50),
+            fee_row(4, "Overpaid Cash", "C", "Cash", 50, 75),
+            fee_row(5, "Inactive", "D", "PAD", 90, 0),
+        ]
+
+        result = self.dashboard_with_rows(rows)
+
+        self.assertEqual(result["outstanding_balance"], 140)
+        self.assertEqual(
+            {row["student_name"]: row["balance"] for row in result["unpaid"]},
+            {"Partial PAD": 60, "Unpaid Card": 80},
+        )
+        self.assertEqual(result["by_payment_method"]["PAD"]["outstanding_balance"], 60)
+        self.assertEqual(result["by_payment_method"]["Credit Card"]["outstanding_balance"], 80)
+        self.assertEqual(result["by_payment_method"]["Cash"]["outstanding_balance"], 0)
+
+    def test_future_selected_month_has_no_outstanding_before_it_starts(self):
+        rows = [fee_row(1, "January Student", "C", "PAD", 100, 0)]
+
+        result = self.dashboard_with_rows(rows, "Jan-27")
+
+        self.assertEqual(result["outstanding_balance"], 0)
+        self.assertEqual(result["unpaid"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

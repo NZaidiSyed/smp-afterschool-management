@@ -1032,7 +1032,7 @@ function renderDashboard() {
     metric("Annual Projected Revenue", money(d.annual_projected_revenue)),
     metric("Total Enrolment Units", d.total_enrolment),
     ...subjectMetrics,
-    metric(`Unpaid - ${selectedMonth}`, unpaid.length, unpaid.length ? "warning" : "success"),
+    metric(`Unpaid Students - ${selectedMonth}`, unpaid.length, unpaid.length ? "warning" : "success"),
     metric(`Outstanding - ${selectedMonth}`, money(d.outstanding_balance), unpaid.length ? "warning" : "success"),
     metric("Active Student/Parent Duplicates", duplicateActiveCount, duplicateActiveCount ? "warning" : "success"),
   ].join("");
@@ -1080,7 +1080,7 @@ function renderDashboard() {
           </div>
         `)
         .join("")
-    : `<div class="empty-state">No overdue students for the selected month.</div>`;
+    : `<div class="empty-state">No unpaid students for the selected month.</div>`;
 }
 
 function monthLabelFromDate(value) {
