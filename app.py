@@ -4017,6 +4017,13 @@ def seed_demo_data(conn, actor_email="system"):
     return {"students_created": created_students, "staff_created": created_staff, "payments_created": payment_updates}
 
 
+def unpaid_monthly_balance(monthly_fee, paid_amount, eligible=True):
+    # Any positive payment entry marks the month as paid, regardless of amount.
+    if not eligible or float(paid_amount or 0) > 0:
+        return 0.0
+    return max(0.0, float(monthly_fee or 0))
+
+
 def fee_tracker(conn):
     payments = get_payments(conn)
     settings = get_settings(conn)
@@ -4027,7 +4034,7 @@ def fee_tracker(conn):
         total_paid = sum(month_values.values())
         monthly_fee = float(student["std_monthly_fee"] or 0)
         current_month_paid = float(month_values.get(current_month, 0) or 0)
-        balance = max(0.0, monthly_fee - current_month_paid) if student["status"].lower() == "c" else 0
+        balance = unpaid_monthly_balance(monthly_fee, current_month_paid, student["status"].lower() == "c")
         rows.append(
             {
                 **student,
@@ -4126,8 +4133,8 @@ def dashboard(conn, current_month="May-26"):
             fee = float(row["std_monthly_fee"] or 0)
             mix["student_count"] += 1
             mix["expected_revenue"] += fee
-            remaining_balance = round(max(0.0, fee - collected), 2)
-            if month_started and remaining_balance > 0:
+            remaining_balance = unpaid_monthly_balance(fee, collected, month_started)
+            if remaining_balance > 0:
                 mix["outstanding_balance"] += remaining_balance
                 unpaid.append({
                     "student_name": row["student_name"],

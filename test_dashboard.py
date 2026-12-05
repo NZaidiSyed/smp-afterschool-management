@@ -38,9 +38,9 @@ class DashboardOutstandingTests(unittest.TestCase):
         ):
             return app.dashboard(object(), month)
 
-    def test_outstanding_starts_on_first_and_includes_partial_unpaid_balances(self):
+    def test_any_positive_payment_marks_month_paid_from_the_first(self):
         rows = [
-            fee_row(1, "Partial PAD", "C", "PAD", 100, 40),
+            fee_row(1, "Tiny PAD", "C", "PAD", 100, 0.1),
             fee_row(2, "Unpaid Card", "C", "Credit Card", 80, 0),
             fee_row(3, "Paid Cash", "C", "Cash", 50, 50),
             fee_row(4, "Overpaid Cash", "C", "Cash", 50, 75),
@@ -49,12 +49,12 @@ class DashboardOutstandingTests(unittest.TestCase):
 
         result = self.dashboard_with_rows(rows)
 
-        self.assertEqual(result["outstanding_balance"], 140)
+        self.assertEqual(result["outstanding_balance"], 80)
         self.assertEqual(
             {row["student_name"]: row["balance"] for row in result["unpaid"]},
-            {"Partial PAD": 60, "Unpaid Card": 80},
+            {"Unpaid Card": 80},
         )
-        self.assertEqual(result["by_payment_method"]["PAD"]["outstanding_balance"], 60)
+        self.assertEqual(result["by_payment_method"]["PAD"]["outstanding_balance"], 0)
         self.assertEqual(result["by_payment_method"]["Credit Card"]["outstanding_balance"], 80)
         self.assertEqual(result["by_payment_method"]["Cash"]["outstanding_balance"], 0)
 
@@ -66,13 +66,14 @@ class DashboardOutstandingTests(unittest.TestCase):
         self.assertEqual(result["outstanding_balance"], 0)
         self.assertEqual(result["unpaid"], [])
 
-    def test_fee_tracker_balance_tracks_partial_payments_for_current_students(self):
+    def test_fee_tracker_treats_any_positive_current_month_payment_as_paid(self):
         students = [
-            {"id": "1", "student_name": "Partial Student", "status": "C", "std_monthly_fee": 100, "subjects": "Math"},
-            {"id": "2", "student_name": "Paid Student", "status": "C", "std_monthly_fee": 80, "subjects": "English"},
-            {"id": "3", "student_name": "Inactive Student", "status": "D", "std_monthly_fee": 70, "subjects": "Math"},
+            {"id": "1", "student_name": "Tiny Payment Student", "status": "C", "std_monthly_fee": 100, "subjects": "Math"},
+            {"id": "2", "student_name": "Unpaid Student", "status": "C", "std_monthly_fee": 80, "subjects": "English"},
+            {"id": "3", "student_name": "Paid Student", "status": "C", "std_monthly_fee": 60, "subjects": "Math"},
+            {"id": "4", "student_name": "Inactive Student", "status": "D", "std_monthly_fee": 70, "subjects": "Math"},
         ]
-        payments = {"1": {"Dec-26": 40}, "2": {"Dec-26": 80}, "3": {"Dec-26": 0}}
+        payments = {"1": {"Dec-26": 0.1}, "2": {"Dec-26": 0}, "3": {"Dec-26": 60}, "4": {"Dec-26": 0}}
 
         with (
             patch("app.get_payments", return_value=payments),
@@ -81,8 +82,8 @@ class DashboardOutstandingTests(unittest.TestCase):
         ):
             rows = app.fee_tracker(object())
 
-        self.assertEqual([row["balance"] for row in rows], [60, 0, 0])
-        self.assertEqual([row["current_month_balance"] for row in rows], [60, 0, 0])
+        self.assertEqual([row["balance"] for row in rows], [0, 80, 0, 0])
+        self.assertEqual([row["current_month_balance"] for row in rows], [0, 80, 0, 0])
 
 
 if __name__ == "__main__":
