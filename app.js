@@ -35,6 +35,7 @@ let state = {
   batchImportFileName: "",
   rosterSortField: null,
   rosterSortOrder: "asc",
+  feeBalanceSortOrder: null,
 };
 
 let appConfig = { auth_required: false };
@@ -1544,13 +1545,20 @@ function renderFeeTracker() {
     ? state.fee_tracker
     : state.fee_tracker.filter((row) => row.status.toUpperCase() === "C");
   const term = (qs("#feeSearch")?.value || "").toLowerCase();
-  const rows = term ? statusRows.filter((row) => JSON.stringify(row).toLowerCase().includes(term)) : statusRows;
+  const rows = term ? statusRows.filter((row) => JSON.stringify(row).toLowerCase().includes(term)) : [...statusRows];
   const pendingPad = state.pending_pad?.amounts || {};
   const padMonth = state.pending_pad?.month;
   const canVerifyPad = canDeleteStudentRecords();
   const visibleMonths = feeVisibleMonths();
   renderFeeMonthControls(visibleMonths);
-  const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Total Paid (All Months)", "Current Month Balance"];
+  if (state.feeBalanceSortOrder) {
+    const direction = state.feeBalanceSortOrder === "asc" ? 1 : -1;
+    rows.sort((a, b) => direction * ((Number(a.balance) || 0) - (Number(b.balance) || 0))
+      || String(a.student_name || "").localeCompare(String(b.student_name || "")));
+  }
+  const balanceSortIndicator = state.feeBalanceSortOrder === "asc" ? "?" : state.feeBalanceSortOrder === "desc" ? "?" : "?";
+  const balanceHeader = `<span class="sortable-header" data-sort-field="current-month-balance" title="Click to sort by Current Month Balance (Ascending/Descending)" style="cursor: pointer; user-select: none;">Current Month Balance <span class="sort-indicator${state.feeBalanceSortOrder ? " active" : " unsorted"}" style="margin-left: 6px;">${balanceSortIndicator}</span></span>`;
+  const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, "Total Paid (All Months)", balanceHeader];
   const body = rows.map((row) => [
     row.number,
     `<span class="${[isCurrentMonthOverdue(row) ? "overdue-name" : "", isActiveDuplicateName(row) ? "duplicate-name" : ""].filter(Boolean).join(" ")}">${row.student_name}</span>`,
@@ -1569,7 +1577,7 @@ function renderFeeTracker() {
       return `<input class="payment-input${pending ? " pad-pending" : ""}" data-student="${row.id}" data-month="${m}" value="${suggested ?? (row.months[m] || "")}" aria-label="${label}" inputmode="decimal"${pending && !canVerifyPad ? " readonly" : ""}>`;
     }),
     paymentMoney.format(row.total_paid),
-    money(row.balance),
+    `<span class="${isCurrentMonthBalanceDue(row) ? "overdue-name" : ""}">${money(row.balance)}</span>`,
   ]);
   const totalRow = (label, totals) => [
     "", label, "", "", "", "", "", money(totals.stdFee), "", number(totals.units),
@@ -1582,6 +1590,15 @@ function renderFeeTracker() {
   }
   body.push(totalRow(allStudents ? "All Students Total" : "Current Students Total", feeTotals(statusRows)));
   renderTable(qs("#feeTable"), headers, body, { footerLast: true });
+  const balanceHeaderElement = qs("#feeTable [data-sort-field='current-month-balance']")?.closest("th");
+  if (balanceHeaderElement) {
+    balanceHeaderElement.style.cursor = "pointer";
+    balanceHeaderElement.setAttribute("aria-sort", state.feeBalanceSortOrder === "asc" ? "ascending" : state.feeBalanceSortOrder === "desc" ? "descending" : "none");
+    balanceHeaderElement.addEventListener("click", () => {
+      state.feeBalanceSortOrder = state.feeBalanceSortOrder === "asc" ? "desc" : "asc";
+      renderFeeTracker();
+    });
+  }
   qs("#feePadReview").hidden = !Object.keys(pendingPad).length;
   qs("#feePadReviewMessage").textContent = `Pending PAD payments for ${padMonth}: ${Object.keys(pendingPad).length}. Yellow amounts are excluded from paid totals until verified.`;
   qs("#verifyPadPayments").hidden = !canVerifyPad;
@@ -1633,6 +1650,15 @@ function isCurrentMonthOverdue(row) {
   const sameMonth = now.getFullYear() === month.getFullYear() && now.getMonth() === month.getMonth();
   const afterFifth = now.getDate() > 5;
   return sameMonth && afterFifth && !Number(row.months[currentMonth] || 0);
+}
+
+function isCurrentMonthBalanceDue(row) {
+  const now = new Date();
+  const currentMonth = state.settings.current_month || "May-26";
+  const month = monthDate(currentMonth);
+  if (!month || row.status.toUpperCase() !== "C") return false;
+  const sameMonth = now.getFullYear() === month.getFullYear() && now.getMonth() === month.getMonth();
+  return sameMonth && Number(row.balance || 0) > 0;
 }
 
 function feeTotals(rows) {
@@ -1691,7 +1717,7 @@ function sortHeader(field, label) {
       ? '<span class="sort-indicator active" style="margin-left: 6px; font-size: 11px; font-weight: 900; color: #ffffff; background: var(--accent); padding: 1px 5px; border-radius: 3px; vertical-align: middle;">▲</span>'
       : '<span class="sort-indicator active" style="margin-left: 6px; font-size: 11px; font-weight: 900; color: #ffffff; background: var(--accent); padding: 1px 5px; border-radius: 3px; vertical-align: middle;">▼</span>';
   }
-  return `<span class="sortable-header" data-sort-field="${field}" onclick="toggleRosterSort('${field}')" title="Click to sort by ${label} (Ascending/Descending)" style="cursor: pointer; user-select: none; display: inline-flex; align-items: center; color: var(--accent); font-weight: 700; padding: 2px 4px; border-radius: 4px;">${label}${indicator}</span>`;
+  return `<span class="sortable-header" data-sort-field="${field}" title="Click to sort by ${label} (Ascending/Descending)" style="cursor: pointer; user-select: none; display: inline-flex; align-items: center; color: var(--accent); font-weight: 700; padding: 2px 4px; border-radius: 4px;">${label}${indicator}</span>`;
 }
 
 function toggleRosterSort(field) {
@@ -1704,6 +1730,18 @@ function toggleRosterSort(field) {
   renderRoster();
 }
 window.toggleRosterSort = toggleRosterSort;
+
+function renderRosterPaymentMethodFilter() {
+  const filter = qs("#rosterPaymentMethodFilter");
+  if (!filter) return;
+  const selected = filter.value;
+  const methods = [...new Set((state.students || [])
+    .map((student) => String(student.payment_method || "").trim())
+    .filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  filter.innerHTML = `<option value="all">All Methods</option>${methods.map((method) => `<option value="${escapeHtml(method)}">${escapeHtml(method)}</option>`).join("")}`;
+  filter.value = methods.includes(selected) ? selected : "all";
+}
 
 function rosterStatusChangeDates() {
   const lastStatusChangeDates = new Map();
@@ -1721,6 +1759,8 @@ function rosterStatusChangeDates() {
 function renderRoster() {
   const term = qs("#search").value.toLowerCase();
   const filter = qs("#rosterStatusFilter").value;
+  renderRosterPaymentMethodFilter();
+  const paymentMethodFilter = qs("#rosterPaymentMethodFilter").value;
   const deleteAction = canDeleteStudentRecords()
     ? (id) => `<button class="small danger" data-review-delete="${id}">Review/Delete</button>`
     : () => "";
@@ -1732,6 +1772,7 @@ function renderRoster() {
       if (s.deleted_at) return false;
       return filter === "all" || s.status.toUpperCase() === "C";
     })
+    .filter((s) => paymentMethodFilter === "all" || String(s.payment_method || "").trim() === paymentMethodFilter)
     .filter((s) => JSON.stringify(s).toLowerCase().includes(term));
 
   if (state.rosterSortField) {
@@ -1783,6 +1824,9 @@ function renderRoster() {
       } else if (field === "subjects") {
         valA = subjectText(a.subjects).trim();
         valB = subjectText(b.subjects).trim();
+      } else if (field === "payment_method") {
+        valA = String(a.payment_method || "").trim();
+        valB = String(b.payment_method || "").trim();
       }
 
       // Handle blank / missing values: always keep empty values at the bottom
@@ -1830,7 +1874,7 @@ function renderRoster() {
     sortHeader("subjects", "Subjects"),
     "Weekly Schedule",
     "STD Fee",
-    "Pay Method",
+    sortHeader("payment_method", "Pay Method"),
     "Phone",
     "Email",
     "Last Modification",
@@ -1842,6 +1886,9 @@ function renderRoster() {
     const sortEl = th.querySelector("[data-sort-field]");
     if (sortEl) {
       th.style.cursor = "pointer";
+      th.setAttribute("aria-sort", state.rosterSortField === sortEl.dataset.sortField
+        ? (state.rosterSortOrder === "asc" ? "ascending" : "descending")
+        : "none");
       th.onclick = (e) => {
         e.preventDefault();
         toggleRosterSort(sortEl.dataset.sortField);
@@ -4231,6 +4278,7 @@ qs("#feeCurrentMonths").addEventListener("click", () => {
   renderFeeTracker();
 });
   qs("#rosterStatusFilter").addEventListener("change", renderRoster);
+qs("#rosterPaymentMethodFilter").addEventListener("change", renderRoster);
   qs("#presenceDayFilter")?.addEventListener("change", renderPresence);
   document.querySelectorAll("#presenceSubtabs .subtab").forEach((btn) => {
     btn.addEventListener("click", () => {
