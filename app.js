@@ -1075,7 +1075,7 @@ function renderDashboard() {
     ? unpaid
         .map((row) => `
           <div class="unpaid-item">
-            <strong>${escapeHtml(row.student_name)}</strong>
+            <strong class="overdue-name">${escapeHtml(row.student_name)}</strong>
             <span>${escapeHtml(row.parent_guardian || "No guardian")} - ${escapeHtml(subjectText(row.subjects))} - Outstanding ${money(row.balance)}</span>
           </div>
         `)
@@ -1441,7 +1441,7 @@ function renderFeeTracker() {
   const headers = ["#", "Student Name", "Parent / Guardian", "Status", "Enrol Date", "Subjects", "Type", "STD Fee", "Pay Method", "Units", ...visibleMonths, balanceHeader, "Total Paid (All Months)"];
   const body = rows.map((row) => [
     row.number,
-    `<span class="${[isCurrentMonthOverdue(row) ? "overdue-name" : "", isActiveDuplicateName(row) ? "duplicate-name" : ""].filter(Boolean).join(" ")}">${row.student_name}</span>`,
+    `<span class="${[isCurrentMonthBalanceDue(row) ? "overdue-name" : "", isActiveDuplicateName(row) ? "duplicate-name" : ""].filter(Boolean).join(" ")}">${row.student_name}</span>`,
     row.parent_guardian,
     `<span class="status-badge ${row.status.toUpperCase() === "C" ? "current" : "inactive"}">${row.status}</span>`,
     row.enrol_date,
@@ -1728,7 +1728,7 @@ function renderRoster() {
 
     return [
       s.number,
-      `<button class="link-button ${[isStudentOverdue(s.id) ? "overdue-name" : "", isActiveDuplicateName(s) ? "duplicate-name" : ""].filter(Boolean).join(" ")}" data-profile="${s.id}">${s.student_name}</button>`,
+      `<button class="link-button ${[isStudentCurrentMonthBalanceDue(s.id) ? "overdue-name" : "", isActiveDuplicateName(s) ? "duplicate-name" : ""].filter(Boolean).join(" ")}" data-profile="${s.id}">${s.student_name}</button>`,
       s.parent_guardian || "",
       rateTypeBadge,
       `<span class="status-badge ${s.deleted_at ? "inactive" : s.status && s.status.toUpperCase() === "C" ? "current" : "inactive"}">${s.deleted_at ? "Deleted" : (s.status || "")}</span>`,
@@ -1782,9 +1782,9 @@ function renderRoster() {
   document.querySelectorAll("[data-restore-student]").forEach((button) => button.addEventListener("click", () => restoreStudent(button.dataset.restoreStudent)));
 }
 
-function isStudentOverdue(studentId) {
+function isStudentCurrentMonthBalanceDue(studentId) {
   const row = state.fee_tracker.find((item) => String(item.id) === String(studentId));
-  return row ? isCurrentMonthOverdue(row) : false;
+  return row ? isCurrentMonthBalanceDue(row) : false;
 }
 
 function showStudentProfile(id) {

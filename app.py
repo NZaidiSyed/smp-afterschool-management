@@ -4027,7 +4027,7 @@ def fee_tracker(conn):
         total_paid = sum(month_values.values())
         monthly_fee = float(student["std_monthly_fee"] or 0)
         current_month_paid = float(month_values.get(current_month, 0) or 0)
-        balance = 0 if student["status"].lower() != "c" or current_month_paid > 0 else monthly_fee
+        balance = max(0.0, monthly_fee - current_month_paid) if student["status"].lower() == "c" else 0
         rows.append(
             {
                 **student,
