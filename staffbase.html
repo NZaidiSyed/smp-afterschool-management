@@ -642,6 +642,20 @@ async function requestStaffAttendance(path, options = {}) {
   return data;
 }
 
+async function requestScheduling(path) {
+  const headers = {};
+  const token = centreSession
+    ? new URLSearchParams(location.search).get('access_token')
+    : localStorage.getItem('sb_jwt');
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const response = await fetch(`/api/scheduling${path}`, { headers });
+  const data = await response.json();
+  if (!response.ok || data.ok === false) {
+    throw new Error(data.error || 'Scheduling request failed.');
+  }
+  return data;
+}
+
 async function syncToServer(endpoint, data) {
   if (!USE_API) return;
   try {
@@ -760,7 +774,7 @@ async function probeServerAndLoadData() {
     SCHOOL = JSON.parse(localStorage.getItem('sb_school')) || DEFAULT_SCHOOL;
     if (!SCHOOL.openDays) SCHOOL.openDays = ['Tue','Wed','Thu','Fri','Sat'];
     USERS = JSON.parse(localStorage.getItem('sb_users')) || INITIAL_USERS;
-    SUBJECTS = JSON.parse(localStorage.getItem('sb_subjects')) || DEFAULT_SUBJECTS;
+    SUBJECTS = JSON.parse(localStorage.getItem('sb_subjects')) || ['Mathematics', 'Science', 'English', 'History', 'Arts', 'PE', 'Administration', 'Support'];
     SCHEDULE = JSON.parse(localStorage.getItem('sb_schedule')) || { published: true, publishedAt: '', week: '', weekKey: '', shifts: buildDefaultSchedule() };
     REQUESTS = JSON.parse(localStorage.getItem('sb_requests')) || [];
     ANNOUNCEMENTS = [];
@@ -875,7 +889,7 @@ if (!SCHEDULE || SCHEDULE.weekKey !== defaultWeekKey) {
       publishedAt: '',
       week: defaultWeekLabel,
       weekKey: defaultWeekKey,
-      shifts: buildDefaultSchedule(),
+      shifts: {},
     };
   }
 }
@@ -918,7 +932,7 @@ const SHIFT_TYPES = {
 const ROLES = {
   principal_owner:    { label: 'Principal/Owner', badge: 'badge-purple', perms: ['all'] },
   administrator:      { label: 'Administrator', badge: 'badge-gold', perms: ['manage_staff','schedule','timesheets','reports','approve','announce','gps_override','clock'] },
-  office_manager:     { label: 'Office Manager', badge: 'badge-teal', perms: ['schedule','timesheets','reports','approve','announce','gps_override','clock'] },
+  office_manager:     { label: 'Office Manager', badge: 'badge-teal', perms: ['manage_staff','schedule','timesheets','reports','approve','announce','gps_override','clock'] },
   manager:            { label: 'Manager', badge: 'badge-teal', perms: ['manage_staff','schedule','timesheets','reports','approve','announce','gps_override','clock'] },
   office_assistant:   { label: 'Office Assistant', badge: 'badge-indigo', perms: ['clock','request'] },
   staff:              { label: 'Staff', badge: 'badge-blue', perms: ['clock','request'] },
@@ -928,6 +942,9 @@ function can(perm) {
   if (!CU) return false;
   if (CU.role === 'principal_owner') return true;
   return (ROLES[CU.role]?.perms || []).includes(perm);
+}
+function isAdmin() {
+  return CU && (CU.role === 'principal_owner' || CU.role === 'administrator');
 }
 function isManager() {
   return CU && (CU.role === 'principal_owner' || CU.role === 'administrator' || CU.role === 'office_manager' || CU.role === 'manager');
@@ -1000,7 +1017,7 @@ async function checkAutoLogin() {
 
 function saveSchedule() {
   localStorage.setItem('sb_schedule', JSON.stringify(SCHEDULE));
-  syncToServer('schedule', SCHEDULE);
+  if (!USE_API) syncToServer('schedule', SCHEDULE);
   notifyParent('sb_schedule', SCHEDULE);
 }
 
@@ -1051,9 +1068,19 @@ function notifyParent(key, data) {
   try { window.parent.postMessage({ type: 'sb:dataChanged', key, data }, '*'); } catch (e) {}
 }
 
-// Listen for settings pushes from the parent (school name, subjects, hours).
+// Listen for settings pushes from the parent and staff-directory updates from embedded scheduler.
 window.addEventListener('message', (event) => {
-  if (event.origin !== location.origin || event.source !== window.parent || event.data?.type !== 'smp:settingsChanged') return;
+  if (event.origin !== location.origin) return;
+  if (event.data?.type === 'smp-scheduling-staff-updated') {
+    loadDataSnapshot().then((ok) => {
+      if (ok && typeof toast === 'function') {
+        const count = Array.isArray(event.data.created) ? event.data.created.length : 0;
+        if (count) toast(`${count} new staff member(s) added from Excel upload (default PIN: 1111).`, 'ok');
+      }
+    });
+    return;
+  }
+  if (event.source !== window.parent || event.data?.type !== 'smp:settingsChanged') return;
   const d = event.data;
   applyCentreMetadata(d);
   if (Array.isArray(d.el_students)) {
@@ -1393,7 +1420,7 @@ function buildSidebar() {
     { id:'attendance',    icon:'ti-clock-hour-4',     label:'My Attendance',                    staffOk: true, staffOnly: true },
     { id:'timesheets',    icon:'ti-report',           label:'Attendance & Timesheets',          staffOk: false, mgr: true },
     { id:'staff',         icon:'ti-users',            label:'Staff Management',                 staffOk: false, mgr: true, section: '— TEAM —' },
-    { id:'swapboard',     icon:'ti-arrows-exchange',  label:'Shift Swap Board',                 staffOk: false, mgr: true },
+    { id:'swapboard',     icon:'ti-arrows-exchange',  label:'Shift Swap Board',                 staffOk: true },
     { id:'requests',      icon:'ti-calendar-off',     label:'Time-Off Requests',                staffOk: false, mgr: true },
     { id:'documents',     icon:'ti-file-certificate', label:'Document Vault',                   staffOk: false, mgr: true },
     { id:'announcements', icon:'ti-speakerphone',     label:'Staff Announcements',              staffOk: true, section: '— COMMUNICATIONS —' },
@@ -1436,7 +1463,7 @@ function buildSidebar() {
 
 function navigate(pg) {
   if (!CU) return;
-  if (!isManager() && !['schedule', 'checkin', 'attendance', 'announcements'].includes(pg)) {
+  if (!isManager() && !['schedule', 'checkin', 'attendance', 'swapboard', 'announcements'].includes(pg)) {
     navigate('schedule');
     return;
   }
@@ -1464,11 +1491,11 @@ function navigate(pg) {
   $('page-title').firstElementChild.textContent = centreName;
 
   const topbarActions = {
-    schedule: isManager() ? `<button class="btn btn-gold" onclick="publishSchedule()"><i class="ti ti-send"></i>${SCHEDULE.published ? 'Re-publish' : 'Publish Schedule'}</button>` : '',
+    schedule: '',
     requests: !isManager() ? `<button class="btn btn-primary" onclick="showNewRequest()"><i class="ti ti-plus"></i>New Request</button>` : '',
     announcements: isManager() ? `<button class="btn btn-primary" onclick="showNewAnnouncement()"><i class="ti ti-speakerphone"></i>Post Announcement</button>` : '',
     staff: can('manage_staff') ? `<button class="btn btn-primary" onclick="showAddStaff()"><i class="ti ti-user-plus"></i>Add Staff</button>` : '',
-    swapboard: !isManager() ? `<button class="btn btn-primary" onclick="showPostSwap()"><i class="ti ti-plus"></i>Post Shift to Swap</button>` : '',
+    swapboard: '',
     documents: isManager() ? `<button class="btn btn-primary" onclick="showUploadDoc()"><i class="ti ti-upload"></i>Upload Document</button>` : '',
     timesheets: isManager() ? `<button class="btn btn-gold" onclick="approveAllTimesheets()"><i class="ti ti-circle-check"></i>Approve All</button>` : '',
   };
@@ -1536,12 +1563,27 @@ async function doClock(uid, type, gpsOK, lat, lng, dist) {
 // ═══════════════════════════════════════════════════════════════════════════
 // PAGE: DASHBOARD
 // ═══════════════════════════════════════════════════════════════════════════
-function pgDashboard() {
-  const staff = USERS.filter(u => u.role === 'staff' || u.role === 'office_assistant');
+async function pgDashboard() {
+  const staff = USERS.filter(u => u.active !== false && (u.role === 'staff' || u.role === 'office_assistant'));
+  let schedSnap = null;
+  if (USE_API) {
+    try {
+      const bounds = attWeekBounds(0);
+      const [snap, ledger] = await Promise.all([
+        requestScheduling(`?week_start=${bounds.start}`).catch(() => null),
+        requestStaffAttendance(`/ledger?start=${bounds.start}&end=${bounds.end}`).catch(() => null),
+      ]);
+      schedSnap = snap;
+      if (ledger) syncClockDataFromLedger(ledger);
+    } catch (_) {}
+  }
   const cIn = Object.values(CLOCK_DATA).filter(d => d.status === 'in').length;
   const pending = REQUESTS.filter(r => r.status === 'pending').length;
-  const unacked = Object.values(SCHEDULE.shifts).reduce((acc, s) => acc + Object.values(s).filter(sh => !sh.ack).length, 0);
-  const myShifts = SCHEDULE.shifts[CU.id] || {};
+  const isPublished = schedSnap ? Boolean(schedSnap.published_revision) : Boolean(SCHEDULE.published);
+  const pubLabel = schedSnap?.published_at ? new Date(schedSnap.published_at).toLocaleDateString('en-CA', { month: 'short', day: 'numeric' }) : (SCHEDULE.publishedAt || '');
+  const unacked = schedSnap
+    ? (schedSnap.receipts || []).filter(r => !r.acknowledged_at).length
+    : Object.values(SCHEDULE.shifts || {}).reduce((acc, s) => acc + Object.values(s || {}).filter(sh => !sh.ack).length, 0);
   const hr = new Date().getHours();
   const greeting = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
 
@@ -1550,9 +1592,9 @@ function pgDashboard() {
       <div class="banner">
         <div style="display:flex;justify-content:space-between;align-items:center">
           <div>
-            <div style="font-family:var(--serif);font-size:22px;color:#fff;margin-bottom:4px">${greeting}, ${CU.name.split(' ')[0]}!</div>
+            <div style="font-family:var(--serif);font-size:22px;color:#fff;margin-bottom:4px">${greeting}, ${escHtml(CU.name.split(' ')[0])}!</div>
             <div style="font-size:12px;color:rgba(255,255,255,.5)">${new Date().toLocaleDateString([],{weekday:'long',year:'numeric',month:'long',day:'numeric'})}</div>
-            ${SCHEDULE.published ? `<div style="margin-top:8px"><span class="badge badge-green"><i class="ti ti-circle-check"></i> Schedule published · ${SCHEDULE.publishedAt}</span></div>` : `<div style="margin-top:8px"><span class="badge badge-gold">Draft — schedule not yet published</span></div>`}
+            ${isPublished ? `<div style="margin-top:8px"><span class="badge badge-green"><i class="ti ti-circle-check"></i> Schedule published${pubLabel ? ` · ${escHtml(pubLabel)}` : ''}</span></div>` : `<div style="margin-top:8px"><span class="badge badge-gold">Draft — schedule not yet published</span></div>`}
           </div>
           <div style="text-align:right">${mkAv(CU,52)}</div>
         </div>
@@ -1598,6 +1640,7 @@ function pgDashboard() {
         </div>
       </div>`;
   } else {
+    const myShifts = SCHEDULE.shifts[CU.id] || {};
     // Staff view — personal dashboard ONLY
     $('content-area').innerHTML = `
       <div class="banner">
@@ -1872,343 +1915,103 @@ function pgSchedule() {
     $('content-area').innerHTML = `<iframe title="${isManager() ? 'Schedule Builder' : 'My Schedule'}" src="staff-scheduler.html${staffSession ? '?staff_session=1' : ''}" style="width:100%;height:calc(100vh - 125px);border:0;border-radius:12px"></iframe>`;
     return;
   }
-  if (isManager()) {
-    const staff = USERS.filter(u => u.role === 'staff' || u.role === 'office_assistant');
-    
-    let viewSelector = `
-      <div class="schedule-view-toggle" style="display:flex;gap:10px;margin-bottom:18px;border-bottom:1px solid var(--bdr);padding-bottom:12px;width:100%">
-        <button class="btn ${currentScheduleView === 'shifts' ? 'btn-primary' : 'btn-ghost'}" onclick="setScheduleView('shifts')"><i class="ti ti-calendar-week"></i> Weekly Shifts</button>
-        <button class="btn ${currentScheduleView === 'teachers' ? 'btn-primary' : 'btn-ghost'}" onclick="setScheduleView('teachers')"><i class="ti ti-users"></i> Teacher Daily Schedule</button>
-      </div>
-    `;
-
-    if (currentScheduleView === 'shifts') {
-      $('content-area').innerHTML = viewSelector + `
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;flex-wrap:wrap;gap:10px">
-          <div>
-            <div style="font-size:13px;font-weight:600;color:var(--tx-2)">Week: ${SCHEDULE.week}</div>
-            ${SCHEDULE.published?`<span class="badge badge-green" style="margin-top:5px"><i class="ti ti-circle-check"></i> Published ${SCHEDULE.publishedAt}</span>`:'<span class="badge badge-gold" style="margin-top:5px">Draft — staff cannot see this yet</span>'}
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn" onclick="navigateWeek(-1)"><i class="ti ti-chevron-left"></i> Prev week</button>
-            <button class="btn" onclick="navigateWeek(1)">Next week <i class="ti ti-chevron-right"></i></button>
-            <button class="btn" onclick="copyPreviousWeek()"><i class="ti ti-copy"></i> Copy Prev Week</button>
-          </div>
-        </div>
-        <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px">
-          <div style="overflow-x:auto">
-            <div class="sched-grid" style="min-width:760px; grid-template-columns: 180px repeat(${DAYS.length}, 1fr);">
-              <div class="sched-head" style="text-align:left;padding:10px 14px">Staff Member</div>
-              ${DAYS.map((d,i)=>{
-                const mon = isoWeekToMondayDate(SCHEDULE.weekKey);
-                const dayOffsets = { Mon:0, Tue:1, Wed:2, Thu:3, Fri:4, Sat:5, Sun:6 };
-                const offset = dayOffsets[d] || 0;
-                const dayDate = new Date(mon);
-                dayDate.setDate(mon.getDate() + offset);
-                const dateStr = dayDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-                return `<div class="sched-head">${d.toUpperCase()} (${dateStr})</div>`;
-              }).join('')}
-              ${staff.map(u => {
-                const totalH = DAYS.reduce((a,d) => a + getShiftHours(SCHEDULE.shifts[u.id]?.[d]), 0);
-                return `
-                  <div class="sched-emp"><div style="display:flex;align-items:center;gap:9px">${mkAv(u,28)}<div><div style="font-weight:600;font-size:12px">${u.name}</div><div style="font-size:10px;color:var(--tx-3)">${deptDot(u.dept)}${u.dept}</div></div></div><div style="margin-left:auto;font-size:11px;font-weight:700;color:var(--navy-3);padding-right:8px">${totalH}h</div></div>
-                  ${DAYS.map(d => {
-                    const sh = SCHEDULE.shifts[u.id]?.[d];
-                    const isELFill = sh?.elAutoFilled;
-                    return `<div class="sched-cell" style="text-align:center;cursor:pointer;${isELFill?'outline:2px solid var(--teal);outline-offset:-2px;':''}" onclick="editShift(${u.id},'${d}')">
-                      ${sh ? shiftTag(sh.type, true) + (sh.type!=='Off'?`<div style="font-size:9.5px;font-weight:600;color:var(--tx-2);margin-top:3.5px">${formatShiftTime(sh.start, sh.end)}</div><div style="font-size:9px;color:var(--tx-3);margin-top:1.5px">${sh.location}${isELFill?' <span style="color:var(--teal);font-weight:700">EL</span>':''}</div>`:'') : '<span style="color:var(--tx-4);font-size:12px">+</span>'}
-                    </div>`;
-                  }).join('')}`;
-              }).join('')}
-            </div>
-          </div>
-        </div>
-        <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center">
-          ${Object.entries(SHIFT_TYPES).map(([k,v])=>`<div style="display:flex;align-items:center;gap:5px">${shiftTag(k)}<span style="font-size:11px;color:var(--tx-2)">${v.label}</span></div>`).join('')}
-          <span style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--teal)"><span style="width:10px;height:10px;border:2px solid var(--teal);border-radius:2px;display:inline-block"></span> EL auto-filled</span>
-          <div style="margin-left:auto;font-size:12px;color:var(--tx-3)">Click a cell to edit shift</div>
-        </div>
-      `;
-    } else {
-      const rosterSlots = getELStudentSlots();
-      const teacherAssignments = [];
-      for (const key of ['sb_teacher_assignments', 'smp_roster_teacher_assignments']) {
-        try {
-          const records = JSON.parse(localStorage.getItem(key) || '[]');
-          if (Array.isArray(records)) teacherAssignments.push(...records);
-        } catch (error) {
-          console.error("Error parsing teacher assignments:", error);
-        }
-      }
-      const teacherDays = Object.keys(WEEKDAY_NAMES).filter(day => DAYS.includes(day)
-        || rosterSlots.some(slot => slot.day === day)
-        || teacherAssignments.some(assignment => assignment.weekday === WEEKDAY_NAMES[day]));
-      const day = teacherDays.includes(activeTeacherDay) ? activeTeacherDay : teacherDays[0];
-      const dayAssignments = new Map();
-      for (const assignment of teacherAssignments) {
-        if (assignment.weekday !== WEEKDAY_NAMES[day]) continue;
-        const slotStart = assignment.slotStart ?? (900 + 30 * assignment.slotIdx);
-        if (!Number.isInteger(slotStart) || slotStart < 0 || slotStart >= 1440 || slotStart % 30) continue;
-        const key = JSON.stringify([assignment.studentName, slotStart]);
-        if (!dayAssignments.has(key)) dayAssignments.set(key, { ...assignment, slotStart });
-      }
-      const assignments = [...dayAssignments.values()];
-      const timeSlots = scheduleTimeSlots(SCHOOL.operatingStart, SCHOOL.operatingEnd, [
-        ...rosterSlots.filter(slot => slot.day === day),
-        ...assignments.map(assignment => ({ startMinutes: assignment.slotStart, endMinutes: assignment.slotStart + 30 })),
-      ]);
-
-      // Build teacher rows from actual assignments only (no hardcoded placeholders)
-      // teacherName is now stored as "Teacher 1", "Teacher 2", … — sort numerically
-      const activeTeachers = new Set();
-      assignments.forEach(a => { if (a.teacherName) activeTeachers.add(a.teacherName); });
-      const sortedTeachers = Array.from(activeTeachers).sort((a, b) => {
-        const na = parseInt(a.replace(/\D+/g, '')) || 0;
-        const nb = parseInt(b.replace(/\D+/g, '')) || 0;
-        return na - nb;
-      });
-
-      let tbodyHtml = "";
-      if (sortedTeachers.length === 0) {
-        tbodyHtml = `<tr><td colspan="${timeSlots.length + 1}" style="text-align:center;padding:32px;color:var(--tx-3);font-size:13px">
-          No assignments yet — click <strong>Auto-populate EL</strong> above to fill from the Student Roster.
-        </td></tr>`;
-      } else {
-        sortedTeachers.forEach(teacher => {
-          const uniqueCount = new Set(assignments.filter(a => a.teacherName === teacher).map(a => a.studentName)).size;
-          const countBadge = `<span style="font-size:10px;font-weight:500;color:var(--teal);margin-left:5px">(${uniqueCount} student${uniqueCount !== 1 ? 's' : ''})</span>`;
-          let rowHtml = `<tr><td style="font-weight:700;font-size:13px;min-width:120px;color:var(--navy)">${teacher}${countBadge}</td>`;
-          timeSlots.forEach(slot => {
-            const slotStudents = assignments
-              .filter(a => a.teacherName === teacher && a.slotStart === slot.start)
-              .map(a => a.studentName);
-            rowHtml += slotStudents.length > 0
-              ? `<td>${slotStudents.map(name => `<div class="teacher-student-chip">${name}</div>`).join('')}</td>`
-              : `<td style="color:var(--tx-4);font-size:11px">—</td>`;
-          });
-          rowHtml += `</tr>`;
-          tbodyHtml += rowHtml;
-        });
-      }
-
-      $('content-area').innerHTML = viewSelector + `
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;flex-wrap:gap;gap:10px">
-          <div>
-            <div style="font-size:13px;font-weight:600;color:var(--tx-2)">Teacher Daily Assignments Timeline</div>
-            <span class="badge badge-navy" style="margin-top:5px"><i class="ti ti-clock"></i> 30-minute intervals · EL Rate Type students</span>
-          </div>
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-            <div class="presence-subtabs" style="display:flex;gap:6px">
-              ${teacherDays.map(teacherDay => `
-                <button class="subtab ${day === teacherDay ? 'active' : ''}" onclick="setTeacherActiveDay('${teacherDay}')">${teacherDay}</button>
-              `).join('')}
-            </div>
-            <button class="btn btn-teal" onclick="autoPopulateEL()" title="Auto-fill from EL (Rate Type) student schedules in the Student Roster"><i class="ti ti-sparkles"></i> Auto-populate EL</button>
-          </div>
-        </div>
-
-        <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px">
-          <div style="overflow-x:auto">
-            <table class="presence-timetable">
-              <thead>
-                <tr>
-                  <th>Teacher</th>
-                  ${timeSlots.map(slot => `<th>${slot.label}</th>`).join("")}
-                </tr>
-              </thead>
-              <tbody>
-                ${tbodyHtml}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `;
-    }
-  } else {
-    // Staff — ONLY their own schedule, no other staff visible
-    const myS = SCHEDULE.shifts[CU.id] || {};
-    $('content-area').innerHTML = `
-      <div class="card" style="background:var(--navy);border:none;margin-bottom:18px">
-        <div style="display:flex;align-items:center;gap:14px">${mkAv(CU,52)}<div><div style="font-family:var(--serif);color:#fff;font-size:20px">${CU.name}</div><div style="font-size:12px;color:rgba(255,255,255,.5)">${CU.pos} · ${CU.dept}</div></div></div>
-      </div>
-      ${!SCHEDULE.published ? `
-        <div class="card" style="text-align:center;padding:48px 24px">
-          <i class="ti ti-calendar-time" style="font-size:48px;color:var(--tx-4);display:block;margin-bottom:14px"></i>
-          <div style="font-size:16px;font-weight:700;margin-bottom:8px">Schedule not yet published</div>
-          <div style="font-size:13px;color:var(--tx-2)">You'll receive a notification when your schedule for the week is ready to view.</div>
-        </div>` : `
-      <div style="background:var(--green-lt);border:1.5px solid var(--green);border-radius:var(--r12);padding:11px 16px;margin-bottom:18px;display:flex;align-items:center;gap:10px;font-size:13px;color:var(--green-dk)">
-        <i class="ti ti-circle-check" style="font-size:18px"></i><strong>Your schedule for ${SCHEDULE.week} is published.</strong>
-      </div>
-      <div class="card" style="margin-bottom:16px">
-        <div class="sec-hd"><div class="sec-title">Week of ${SCHEDULE.week}</div></div>
-        ${DAYS.map((d,i)=>{
-          const sh=myS[d];
-          if(!sh)return'';
-          const mon = isoWeekToMondayDate(SCHEDULE.weekKey);
-          const dayOffsets = { Mon:0, Tue:1, Wed:2, Thu:3, Fri:4, Sat:5, Sun:6 };
-          const offset = dayOffsets[d] || 0;
-          const dayDate = new Date(mon);
-          dayDate.setDate(mon.getDate() + offset);
-          const dateStr = dayDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-          const today=new Date().getDay() === (i+1)%7;
-          return `
-          <div style="padding:14px 16px;border-radius:12px;border:${today?'2px solid var(--gold)':'1.5px solid var(--bdr)'};background:${today?'var(--gold-pale)':'var(--sfc)'};margin-bottom:10px">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
-              <div style="flex:1">
-                <div style="display:flex;align-items:center;gap:10px;margin-bottom:5px">
-                  <span style="font-size:13px;font-weight:700;min-width:72px;color:${today?'var(--amber)':'var(--tx-2)'}">${FULL_DAYS[i]} (${dateStr})</span>
-                  ${shiftTag(sh.type)}
-                  ${today?'<span class="badge badge-gold">Today</span>':''}
-                </div>
-                ${sh.type!=='Off'?`<div style="font-size:12px;color:var(--tx-2);padding-left:82px">
-                  <i class="ti ti-clock" style="font-size:12px"></i> <strong>${formatShiftTime(sh.start, sh.end)}</strong>
-                  &nbsp;·&nbsp;<i class="ti ti-map-pin" style="font-size:12px"></i> ${sh.location}
-                  ${sh.notes?`&nbsp;·&nbsp;${sh.notes}`:''}
-                </div>`:''}
-              </div>
-              ${sh.ack?'<span class="badge badge-green"><i class="ti ti-check"></i> Acknowledged</span>':`<button class="btn btn-primary btn-sm" onclick="ackShift(${CU.id},'${d}')"><i class="ti ti-check"></i> Acknowledge</button>`}
-            </div>
-          </div>`;}).join('')}
-      </div>
-      <div class="card">
-        <div class="sec-title" style="margin-bottom:14px">Week summary</div>
-        <div class="g3">
-          ${Object.entries(SHIFT_TYPES).map(([t,v])=>{
-            const cnt=Object.values(myS).filter(s=>s.type===t).length;
-            if(!cnt)return'';
-            return`<div style="padding:12px;border-radius:10px;background:${v.bg};border:1px solid ${v.color}22"><div style="font-size:22px;font-weight:700;color:${v.color}">${cnt}×</div><div style="font-size:11px;color:var(--tx-2);margin-top:2px">${v.label}</div></div>`;
-          }).join('')}
-        </div>
-      </div>`}`;
-  }
-}
-
-function ackShift(uid, day) {
-  if (SCHEDULE.shifts[uid]?.[day]) SCHEDULE.shifts[uid][day].ack = true;
-  pgSchedule(); toast('Shift acknowledged!', 'ok');
-}
-
-function publishSchedule() {
-  SCHEDULE.published = true;
-  SCHEDULE.publishedAt = new Date().toLocaleString('en-CA', { month:'short', day:'numeric', year:'numeric', hour:'2-digit', minute:'2-digit' });
-  saveSchedule();
-  saveScheduleHistory();
-
-  // Create an in-app announcement notification to all staff members
-  const newAnn = {
-    id: ANNOUNCEMENTS.length ? Math.max(...ANNOUNCEMENTS.map(a => a.id)) + 1 : 1,
-    from: (CU && CU.id) ? CU.id : 1,
-    title: `Schedule published for week of ${SCHEDULE.week}`,
-    body: `Your schedule for the week of ${SCHEDULE.week} has been published. Please log in to review your shifts and acknowledge each day.`,
-    date: new Date().toLocaleDateString('en-CA', { month: 'short', day: 'numeric' }),
-    priority: 'normal'
-  };
-  ANNOUNCEMENTS.unshift(newAnn);
-  saveAnnouncements();
-
-  navigate('schedule'); toast('Schedule published! All staff have been notified.', 'ok');
-}
-
-function editShift(uid, day) {
-  const sh = SCHEDULE.shifts[uid]?.[day] || {};
-  const u = USERS.find(x => x.id === uid);
-  openModal(`Edit Shift — ${u?.name} · ${FULL_DAYS[DAYS.indexOf(day)]}`, `
-    <div class="fg"><label class="fl">Shift Type</label>
-      <select class="fc" id="es-type">${Object.keys(SHIFT_TYPES).map(t=>`<option value="${t}" ${sh.type===t?'selected':''}>${SHIFT_TYPES[t].label}</option>`).join('')}</select>
+  const viewSelector = `
+    <div class="schedule-view-toggle" style="display:flex;gap:10px;margin-bottom:18px;border-bottom:1px solid var(--bdr);padding-bottom:12px;width:100%">
+      <button class="btn btn-ghost" onclick="setScheduleView('shifts')"><i class="ti ti-calendar-week"></i> Schedule Builder (Weekly &amp; Monthly)</button>
+      <button class="btn btn-primary" onclick="setScheduleView('teachers')"><i class="ti ti-users"></i> Teacher Daily Schedule</button>
     </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-      <div class="fg"><label class="fl">Start time</label><input class="fc" id="es-start" type="time" value="${sh.start||SCHOOL.operatingStart||'15:00'}"></div>
-      <div class="fg"><label class="fl">End time</label><input class="fc" id="es-end" type="time" value="${sh.end||SCHOOL.operatingEnd||'20:00'}"></div>
-    </div>
-    <div class="fg"><label class="fl">Location / Room</label><input class="fc" id="es-loc" value="${sh.location||''}" placeholder="Room 101, Staff Room, Gymnasium…"></div>
-    <div class="fg"><label class="fl">Notes (optional)</label><input class="fc" id="es-notes" value="${sh.notes||''}" placeholder="Any additional details…"></div>`,
-    `<button class="btn btn-primary" onclick="saveEditShift(${uid},'${day}')"><i class="ti ti-device-floppy"></i> Save</button><button class="btn" onclick="closeModal()">Cancel</button>`);
-
-  const setupModalListeners = () => {
-    const sel = $('es-type');
-    const startInput = $('es-start');
-    const endInput = $('es-end');
-    const locInput = $('es-loc');
-    
-    if (!sel || !startInput || !endInput) return;
-    
-    const updateStates = () => {
-      const type = sel.value;
-      if (type === 'Off') {
-        startInput.value = '';
-        endInput.value = '';
-        startInput.disabled = true;
-        endInput.disabled = true;
-        if (!locInput.value || locInput.value === 'Office') {
-          locInput.value = 'Off';
-        }
-        locInput.disabled = true;
-      } else {
-        startInput.disabled = false;
-        endInput.disabled = false;
-        locInput.disabled = false;
-        if (!startInput.value) startInput.value = SCHOOL.operatingStart || '15:00';
-        if (!endInput.value) endInput.value = SCHOOL.operatingEnd || '20:00';
-        if (locInput.value === 'Off') locInput.value = '';
-      }
-    };
-    
-    sel.addEventListener('change', updateStates);
-    updateStates(); // Initialize state
-  };
-  setTimeout(setupModalListeners, 50);
-}
-function saveEditShift(uid, day) {
-  if (!SCHEDULE.shifts[uid]) SCHEDULE.shifts[uid] = {};
-  const type = $('es-type').value;
-  const start = $('es-start').value;
-  const end = $('es-end').value;
-  
-  if (type !== 'Off' && (!start || !end)) {
-    toast('Please enter both start and end times for manual entry.', 'warn');
-    return;
-  }
-
-  // Conflict detection: check if this staff is already scheduled on the same day with overlapping times
-  if (type !== 'Off' && start && end) {
-    const conflicts = detectShiftConflicts(uid, day, start, end, uid);
-    if (conflicts.length > 0) {
-      toast(`⚠️ Conflict detected on ${day}: this shift overlaps with an existing assignment.`, 'warn');
+  `;
+  const rosterSlots = getELStudentSlots();
+  const teacherAssignments = [];
+  for (const key of ['sb_teacher_assignments', 'smp_roster_teacher_assignments']) {
+    try {
+      const records = JSON.parse(localStorage.getItem(key) || '[]');
+      if (Array.isArray(records)) teacherAssignments.push(...records);
+    } catch (error) {
+      console.error("Error parsing teacher assignments:", error);
     }
   }
-  
-  SCHEDULE.shifts[uid][day] = { 
-    type, 
-    start: type === 'Off' ? null : start, 
-    end: type === 'Off' ? null : end, 
-    location: $('es-loc').value, 
-    notes: $('es-notes').value, 
-    ack: false 
-  };
-  saveSchedule();
-  closeModal(); pgSchedule(); toast('Shift updated!', 'ok');
-}
+  const teacherDays = Object.keys(WEEKDAY_NAMES).filter(day => DAYS.includes(day)
+    || rosterSlots.some(slot => slot.day === day)
+    || teacherAssignments.some(assignment => assignment.weekday === WEEKDAY_NAMES[day]));
+  const day = teacherDays.includes(activeTeacherDay) ? activeTeacherDay : teacherDays[0];
+  const dayAssignments = new Map();
+  for (const assignment of teacherAssignments) {
+    if (assignment.weekday !== WEEKDAY_NAMES[day]) continue;
+    const slotStart = assignment.slotStart ?? (900 + 30 * assignment.slotIdx);
+    if (!Number.isInteger(slotStart) || slotStart < 0 || slotStart >= 1440 || slotStart % 30) continue;
+    const key = JSON.stringify([assignment.studentName, slotStart]);
+    if (!dayAssignments.has(key)) dayAssignments.set(key, { ...assignment, slotStart });
+  }
+  const assignments = [...dayAssignments.values()];
+  const timeSlots = scheduleTimeSlots(SCHOOL.operatingStart, SCHOOL.operatingEnd, [
+    ...rosterSlots.filter(slot => slot.day === day),
+    ...assignments.map(assignment => ({ startMinutes: assignment.slotStart, endMinutes: assignment.slotStart + 30 })),
+  ]);
 
-function detectShiftConflicts(uid, day, newStart, newEnd, excludeUid) {
-  const conflicts = [];
-  const toMins = t => { if (!t) return 0; const [h,m] = t.split(':').map(Number); return h*60+m; };
-  const ns = toMins(newStart), ne = toMins(newEnd);
-  // Check all other staff on the same day for double-booking a location/resource
-  // Also flag if same person has two non-Off shifts (shouldn't happen, but guard it)
-  const staff = USERS.filter(u => u.role === 'staff' || u.role === 'office_assistant');
-  staff.forEach(u => {
-    if (u.id === uid) return;
-    const sh = SCHEDULE.shifts[u.id]?.[day];
-    if (!sh || sh.type === 'Off' || !sh.start || !sh.end) return;
-    if (sh.location && SCHEDULE.shifts[uid]?.[day]?.location && sh.location === SCHEDULE.shifts[uid]?.[day]?.location && sh.location !== 'Office' && sh.location !== 'Off-site') {
-      const ss = toMins(sh.start), se = toMins(sh.end);
-      if (ns < se && ne > ss) {
-        conflicts.push({ uid: u.id, name: u.name, day });
-      }
-    }
+  const activeTeachers = new Set();
+  assignments.forEach(a => { if (a.teacherName) activeTeachers.add(a.teacherName); });
+  const sortedTeachers = Array.from(activeTeachers).sort((a, b) => {
+    const na = parseInt(a.replace(/\D+/g, '')) || 0;
+    const nb = parseInt(b.replace(/\D+/g, '')) || 0;
+    return na - nb;
   });
-  return conflicts;
+
+  let tbodyHtml = "";
+  if (sortedTeachers.length === 0) {
+    tbodyHtml = `<tr><td colspan="${timeSlots.length + 1}" style="text-align:center;padding:32px;color:var(--tx-3);font-size:13px">
+      No assignments yet — click <strong>Auto-populate EL</strong> above to fill from the Student Roster.
+    </td></tr>`;
+  } else {
+    sortedTeachers.forEach(teacher => {
+      const uniqueCount = new Set(assignments.filter(a => a.teacherName === teacher).map(a => a.studentName)).size;
+      const countBadge = `<span style="font-size:10px;font-weight:500;color:var(--teal);margin-left:5px">(${uniqueCount} student${uniqueCount !== 1 ? 's' : ''})</span>`;
+      let rowHtml = `<tr><td style="font-weight:700;font-size:13px;min-width:120px;color:var(--navy)">${escHtml(teacher)}${countBadge}</td>`;
+      timeSlots.forEach(slot => {
+        const slotStudents = assignments
+          .filter(a => a.teacherName === teacher && a.slotStart === slot.start)
+          .map(a => a.studentName);
+        rowHtml += slotStudents.length > 0
+          ? `<td>${slotStudents.map(name => `<div class="teacher-student-chip">${escHtml(name)}</div>`).join('')}</td>`
+          : `<td style="color:var(--tx-4);font-size:11px">—</td>`;
+      });
+      rowHtml += `</tr>`;
+      tbodyHtml += rowHtml;
+    });
+  }
+
+  $('content-area').innerHTML = viewSelector + `
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;flex-wrap:wrap;gap:10px">
+      <div>
+        <div style="font-size:13px;font-weight:600;color:var(--tx-2)">Teacher Daily Assignments Timeline</div>
+        <span class="badge badge-navy" style="margin-top:5px"><i class="ti ti-clock"></i> 30-minute intervals · EL Rate Type students</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <div class="presence-subtabs" style="display:flex;gap:6px">
+          ${teacherDays.map(teacherDay => `
+            <button class="subtab ${day === teacherDay ? 'active' : ''}" onclick="setTeacherActiveDay('${teacherDay}')">${teacherDay}</button>
+          `).join('')}
+        </div>
+        <button class="btn btn-teal" onclick="autoPopulateEL()" title="Auto-fill from EL (Rate Type) student schedules in the Student Roster"><i class="ti ti-sparkles"></i> Auto-populate EL</button>
+      </div>
+    </div>
+
+    <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px">
+      <div style="overflow-x:auto">
+        <table class="presence-timetable">
+          <thead>
+            <tr>
+              <th>Teacher</th>
+              ${timeSlots.map(slot => `<th>${slot.label}</th>`).join("")}
+            </tr>
+          </thead>
+          <tbody>
+            ${tbodyHtml}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3176,177 +2979,8 @@ async function exportTimesheetsCsv() {
 // ═══════════════════════════════════════════════════════════════════════════
 function pgSwapBoard() {
   $('topbar-actions').innerHTML='';
-  $('content-area').innerHTML='<iframe title="Shift swaps" src="staff-scheduler.html?tab=swaps" style="width:100%;height:calc(100vh - 125px);border:0;border-radius:12px"></iframe>';
-  return;
-
-  const mySwaps = SWAPS.filter(s => s.uid === CU.id);
-  const openSwaps = SWAPS.filter(s => s.status === 'open' && s.uid !== CU.id);
-  const claimedByMe = SWAPS.filter(s => s.claimedBy === CU.id);
-  const pendingApproval = SWAPS.filter(s => s.status === 'claimed');
-
-  const docTypeColors = { open: 'var(--blue)', claimed: 'var(--amber)', approved: 'var(--green)', denied: 'var(--red)' };
-
-  const renderSwapCard = (s, showActions) => {
-    const poster = USERS.find(u => u.id === s.uid);
-    const claimer = s.claimedBy ? USERS.find(u => u.id === s.claimedBy) : null;
-    const statusColors = { open: 'badge-blue', claimed: 'badge-gold', approved: 'badge-green', denied: 'badge-red' };
-    const myShift = SCHEDULE.shifts[CU.id]?.[s.day];
-    const canClaim = s.status === 'open' && s.uid !== CU.id && myShift && myShift.type === 'Off';
-    return `
-      <div class="swap-card ${s.status === 'claimed' ? 'claimed' : s.status === 'approved' ? 'approved' : ''}">
-        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px">
-          <div style="display:flex;align-items:center;gap:10px">
-            ${mkAv(poster || {name:'?',av:'?'}, 36)}
-            <div>
-              <div style="font-weight:700;font-size:13px">${poster?.name}</div>
-              <div style="font-size:11px;color:var(--tx-3)">${poster?.pos} · ${poster?.dept}</div>
-            </div>
-          </div>
-          <span class="badge ${statusColors[s.status] || 'badge-gray'}" style="flex-shrink:0;text-transform:capitalize">${s.status}</span>
-        </div>
-        <div style="background:var(--bg);border-radius:var(--r10);padding:10px 14px;margin-bottom:12px;display:flex;flex-wrap:wrap;gap:14px;font-size:12px">
-          <div><span style="color:var(--tx-3)">Day:</span> <strong>${s.day}</strong></div>
-          <div><span style="color:var(--tx-3)">Shift:</span> <strong>${s.shiftType}</strong></div>
-          <div><span style="color:var(--tx-3)">Time:</span> <strong>${s.start} – ${s.end}</strong></div>
-          <div><span style="color:var(--tx-3)">Posted:</span> <strong>${s.postedOn}</strong></div>
-        </div>
-        ${s.note ? `<div style="font-size:12px;color:var(--tx-2);margin-bottom:12px;font-style:italic">"${s.note}"</div>` : ''}
-        ${claimer ? `<div style="font-size:12px;color:var(--amber);margin-bottom:10px;display:flex;align-items:center;gap:7px">${mkAv(claimer,22)} <strong>${claimer.name}</strong> wants to cover this shift</div>` : ''}
-        ${showActions ? `
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            ${s.status === 'open' && s.uid !== CU.id && canClaim ? `<button class="btn btn-primary btn-sm" onclick="claimSwap(${s.id})"><i class="ti ti-hand-finger"></i> Claim This Shift</button>` : ''}
-            ${s.status === 'open' && s.uid !== CU.id && !canClaim && s.uid !== CU.id ? `<div style="font-size:11.5px;color:var(--tx-3);padding:5px 0"><i class="ti ti-info-circle"></i> You need a free slot on ${s.day} to claim</div>` : ''}
-            ${s.status === 'claimed' && isManager() ? `
-              <button class="btn btn-green btn-sm" onclick="approveSwap(${s.id})"><i class="ti ti-check"></i> Approve Swap</button>
-              <button class="btn btn-red btn-sm" onclick="denySwap(${s.id})"><i class="ti ti-x"></i> Deny</button>` : ''}
-            ${s.uid === CU.id && s.status === 'open' ? `<button class="btn btn-sm" onclick="cancelSwap(${s.id})" style="color:var(--red)"><i class="ti ti-trash"></i> Cancel Post</button>` : ''}
-            ${s.claimedBy === CU.id && s.status === 'claimed' ? `<span class="badge badge-gold"><i class="ti ti-clock"></i> Awaiting manager approval</span>` : ''}
-            ${s.status === 'approved' && (s.uid === CU.id || s.claimedBy === CU.id) ? `<span class="badge badge-green"><i class="ti ti-circle-check"></i> Swap approved — schedule updated!</span>` : ''}
-          </div>` : ''}
-      </div>`;
-  };
-
-  if (isManager()) {
-    $('content-area').innerHTML = `
-      <div class="tab-bar" style="margin-bottom:20px" id="swap-tabs">
-        <div class="tab active" onclick="swapTab('all',this)">All Swaps (${SWAPS.length})</div>
-        <div class="tab" onclick="swapTab('pending',this)">Pending Approval (${pendingApproval.length})</div>
-        <div class="tab" onclick="swapTab('open',this)">Open (${SWAPS.filter(s=>s.status==='open').length})</div>
-        <div class="tab" onclick="swapTab('approved',this)">Approved (${SWAPS.filter(s=>s.status==='approved').length})</div>
-      </div>
-      <div id="swap-content">
-        ${SWAPS.length === 0 ? `<div class="card" style="text-align:center;padding:48px"><i class="ti ti-arrows-exchange" style="font-size:48px;color:var(--tx-4);display:block;margin-bottom:14px"></i><div style="font-weight:700;font-size:16px;margin-bottom:6px">No shift swap requests</div><div style="font-size:13px;color:var(--tx-3)">Staff members can post shifts they need covered from the Swap Board.</div></div>` :
-        `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px">
-          ${SWAPS.map(s => renderSwapCard(s, true)).join('')}
-        </div>`}
-      </div>`;
-  } else {
-    $('content-area').innerHTML = `
-      ${openSwaps.length > 0 ? `
-        <div style="margin-bottom:22px">
-          <div style="font-size:13px;font-weight:700;color:var(--tx-2);margin-bottom:12px;display:flex;align-items:center;gap:6px"><i class="ti ti-world"></i> Open Shifts Available to Claim</div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px">
-            ${openSwaps.map(s => renderSwapCard(s, true)).join('')}
-          </div>
-        </div>` : `
-        <div class="card" style="background:var(--green-lt);border:1.5px solid var(--green);margin-bottom:20px;padding:14px 18px;display:flex;align-items:center;gap:10px">
-          <i class="ti ti-circle-check" style="color:var(--green);font-size:20px"></i>
-          <span style="font-size:13px;font-weight:600;color:var(--green-dk)">No open shifts to claim right now. Check back later!</span>
-        </div>`}
-      ${(mySwaps.length > 0 || claimedByMe.length > 0) ? `
-        <div>
-          <div style="font-size:13px;font-weight:700;color:var(--tx-2);margin-bottom:12px;display:flex;align-items:center;gap:6px"><i class="ti ti-user"></i> My Swap Activity</div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px">
-            ${[...mySwaps, ...claimedByMe.filter(s => !mySwaps.find(x=>x.id===s.id))].map(s => renderSwapCard(s, true)).join('')}
-          </div>
-        </div>` : ''}`;
-  }
-}
-
-function swapTab(filter, tab) {
-  document.querySelectorAll('#swap-tabs .tab').forEach(t => t.classList.remove('active'));
-  tab.classList.add('active');
-  const filtered = filter === 'all' ? SWAPS : filter === 'pending' ? SWAPS.filter(s=>s.status==='claimed') : SWAPS.filter(s=>s.status===filter);
-  const container = $('swap-content');
-  if (!container) return;
-  if (filtered.length === 0) {
-    container.innerHTML = `<div class="card" style="text-align:center;padding:32px;color:var(--tx-3)">No swaps in this category.</div>`;
-    return;
-  }
-  container.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px">${filtered.map(s => {
-    const poster = USERS.find(u=>u.id===s.uid), claimer = s.claimedBy ? USERS.find(u=>u.id===s.claimedBy) : null;
-    const statusColors = { open:'badge-blue', claimed:'badge-gold', approved:'badge-green', denied:'badge-red' };
-    return `<div class="swap-card ${s.status==='claimed'?'claimed':s.status==='approved'?'approved':''}">
-      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px">
-        <div style="display:flex;align-items:center;gap:10px">${mkAv(poster||{name:'?',av:'?'},36)}<div><div style="font-weight:700;font-size:13px">${poster?.name}</div><div style="font-size:11px;color:var(--tx-3)">${poster?.pos}</div></div></div>
-        <span class="badge ${statusColors[s.status]||'badge-gray'}">${s.status}</span>
-      </div>
-      <div style="background:var(--bg);border-radius:var(--r10);padding:10px 14px;margin-bottom:10px;display:flex;flex-wrap:wrap;gap:10px;font-size:12px">
-        <div><span style="color:var(--tx-3)">Day:</span> <strong>${s.day}</strong></div>
-        <div><span style="color:var(--tx-3)">Shift:</span> <strong>${s.shiftType}</strong></div>
-        <div><span style="color:var(--tx-3)">Time:</span> <strong>${s.start}–${s.end}</strong></div>
-      </div>
-      ${claimer ? `<div style="font-size:12px;color:var(--amber);margin-bottom:10px;display:flex;align-items:center;gap:7px">${mkAv(claimer,22)} <strong>${claimer.name}</strong> wants to cover</div>` : ''}
-      ${s.status==='claimed' ? `<div style="display:flex;gap:8px"><button class="btn btn-green btn-sm" onclick="approveSwap(${s.id})"><i class="ti ti-check"></i> Approve</button><button class="btn btn-red btn-sm" onclick="denySwap(${s.id})"><i class="ti ti-x"></i> Deny</button></div>` : ''}
-    </div>`;
-  }).join('')}</div>`;
-}
-
-function showPostSwap() {
-  const myShifts = SCHEDULE.shifts[CU.id] || {};
-  const workingDays = DAYS.filter(d => myShifts[d]?.type !== 'Off');
-  if (workingDays.length === 0) { toast('You have no scheduled shifts to post for swap.', 'warn'); return; }
-  openModal('Post Shift for Swap', `
-    <div style="font-size:12.5px;color:var(--tx-2);margin-bottom:14px;line-height:1.5">Select one of your upcoming shifts to post on the Swap Board. A colleague can claim it, and your manager will approve the final swap.</div>
-    <div class="fg"><label class="fl">Which shift to post</label>
-      <select class="fc" id="sw-day">
-        ${workingDays.map(d=>{const sh=myShifts[d];return`<option value="${d}">${d} — ${sh.type} (${sh.start||'?'}–${sh.end||'?'})</option>`;}).join('')}
-      </select>
-    </div>
-    <div class="fg"><label class="fl">Reason (optional)</label>
-      <input class="fc" id="sw-note" placeholder="e.g. Doctor appointment, family commitment…">
-    </div>`,
-    `<button class="btn btn-primary" onclick="submitSwap()"><i class="ti ti-send"></i> Post to Swap Board</button><button class="btn" onclick="closeModal()">Cancel</button>`);
-}
-
-function submitSwap() {
-  const day = $('sw-day')?.value;
-  if (!day) return;
-  const sh = SCHEDULE.shifts[CU.id]?.[day];
-  if (!sh) return;
-  SWAPS.push({ id: Date.now(), uid: CU.id, day, shiftType: sh.type, start: sh.start||'?', end: sh.end||'?', note: $('sw-note')?.value||'', status: 'open', claimedBy: null, postedOn: new Date().toLocaleDateString('en-CA',{month:'short',day:'numeric'}) });
-  saveSwaps();
-  closeModal(); pgSwapBoard(); buildSidebar(); toast('Shift posted to the Swap Board!', 'ok');
-}
-
-function claimSwap(id) {
-  SWAPS = SWAPS.map(s => s.id === id ? { ...s, status: 'claimed', claimedBy: CU.id } : s);
-  saveSwaps(); pgSwapBoard(); buildSidebar(); toast('Shift claimed! Waiting for manager approval.', 'ok');
-}
-
-function approveSwap(id) {
-  const s = SWAPS.find(x => x.id === id);
-  if (!s) return;
-  // Swap the schedule entries
-  const posterShift = SCHEDULE.shifts[s.uid]?.[s.day];
-  const claimerShift = SCHEDULE.shifts[s.claimedBy]?.[s.day];
-  if (posterShift && claimerShift !== undefined) {
-    SCHEDULE.shifts[s.claimedBy][s.day] = { ...posterShift, ack: false };
-    SCHEDULE.shifts[s.uid][s.day] = { type: 'Off', start: null, end: null, location: 'Off', notes: 'Shift swapped', ack: false };
-    saveSchedule();
-  }
-  SWAPS = SWAPS.map(x => x.id === id ? { ...x, status: 'approved' } : x);
-  saveSwaps(); pgSwapBoard(); buildSidebar(); toast('Swap approved — schedule updated!', 'ok');
-}
-
-function denySwap(id) {
-  SWAPS = SWAPS.map(s => s.id === id ? { ...s, status: 'open', claimedBy: null } : s);
-  saveSwaps(); pgSwapBoard(); toast('Swap request denied. Shift returned to open board.', 'info');
-}
-
-function cancelSwap(id) {
-  SWAPS = SWAPS.filter(s => s.id !== id);
-  saveSwaps(); pgSwapBoard(); buildSidebar(); toast('Swap post cancelled.', 'info');
+  const staffSession = !centreSession && USE_API;
+  $('content-area').innerHTML=`<iframe title="Shift swaps" src="staff-scheduler.html?${staffSession ? 'staff_session=1&' : ''}tab=swaps" style="width:100%;height:calc(100vh - 125px);border:0;border-radius:12px"></iframe>`;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3586,10 +3220,10 @@ function pgStaff() {
       <div style="overflow-x:auto">
         <table class="tbl tbl-responsive" id="staff-tbl">
           <thead><tr>
-            <th style="min-width:200px">Name &amp; Email</th>
+            <th style="min-width:185px">Name &amp; Email</th>
             <th>Role</th><th>Department</th><th>Position</th>
             <th>PIN</th><th>Phone</th><th>Status</th>
-            ${can('manage_staff')?'<th>Actions</th>':''}
+            ${can('manage_staff')?'<th style="min-width:165px">Actions</th>':''}
           </tr></thead>
           <tbody id="staff-tbody"></tbody>
         </table>
@@ -3601,17 +3235,21 @@ function pgStaff() {
 function renderStaffTable(list) {
   const tb = $('staff-tbody');
   if (!tb) return;
+  const canManage = can('manage_staff');
   tb.innerHTML = list.map(u => {
-    const canDelete = !u.active && (CU.role === 'principal_owner' || CU.role === 'administrator');
-    return `<tr style="opacity:${u.active?1:.5}">
-    <td class="cell-header"><div style="display:flex;align-items:center;gap:10px">${mkAv(u,32)}<div><div style="font-weight:600">${u.name}</div><div style="font-size:11px;color:var(--tx-3)">${u.email}</div></div></div></td>
+    const targetIsAdmin = u.role === 'principal_owner' || u.role === 'administrator';
+    const canDelete = !u.active && canManage && (isAdmin() || !targetIsAdmin);
+    const needsSetup = u.email && u.email.toLowerCase().endsWith('@pending.local');
+    const pinDisplay = u.pin && u.pin !== '****' ? u.pin : (u.has_pin ? '••••' : '—');
+    return `<tr style="opacity:${u.active?1:.55}">
+    <td class="cell-header"><div style="display:flex;align-items:center;gap:10px">${mkAv(u,32)}<div><div style="font-weight:600">${u.name}</div><div style="font-size:11px;color:var(--tx-3)">${u.email}${needsSetup ? ' <span class="badge badge-amber" style="font-size:9.5px;padding:1px 6px">Needs setup</span>' : ''}</div></div></div></td>
     <td data-label="Role">${roleBadge(u.role)}</td>
     <td data-label="Department"><div style="display:flex;align-items:center;gap:6px">${deptDot(u.dept)}<span>${u.dept}</span></div></td>
     <td data-label="Position" style="font-size:12.5px;color:var(--tx-2)">${u.pos}</td>
-    <td data-label="PIN Code"><code style="background:var(--bg);padding:2px 8px;border-radius:5px;font-size:12px;border:1px solid var(--bdr)">${u.pin || '—'}</code></td>
-    <td data-label="Phone" style="font-size:12px;color:var(--tx-2)">${u.phone || '—'}</td>
+    <td data-label="PIN Code"><code style="background:var(--bg);padding:2px 8px;border-radius:5px;font-size:12px;border:1px solid var(--bdr)" title="${u.has_pin ? 'PIN configured (click Edit to change)' : 'No PIN set'}">${pinDisplay}</code></td>
+    <td data-label="Phone" style="font-size:12px;color:var(--tx-2);white-space:nowrap">${u.phone || '—'}</td>
     <td data-label="Status"><span class="badge ${u.active?'badge-green':'badge-gray'}">${u.active?'Active':'Inactive'}</span></td>
-    ${can('manage_staff')?`<td data-label="Actions"><div style="display:flex;gap:5px"><button class="btn btn-sm" onclick="editStaff('${u.id}')"><i class="ti ti-edit"></i></button><button class="btn btn-sm ${u.active?'btn-red':'btn-green'}" onclick="toggleStaff('${u.id}')">${u.active?'Deactivate':'Activate'}</button>${canDelete?`<button class="btn btn-sm btn-red" onclick="confirmDeleteStaff('${u.id}')" title="Permanently delete this inactive employee"><i class="ti ti-trash"></i> Delete</button>`:''}</div></td>`:''}
+    ${canManage?`<td data-label="Actions" style="white-space:nowrap"><div style="display:flex;gap:5px;flex-wrap:wrap"><button class="btn btn-sm" onclick="editStaff('${u.id}')" title="Edit staff details, email &amp; PIN"><i class="ti ti-edit"></i> Edit</button><button class="btn btn-sm ${u.active?'btn-red':'btn-green'}" onclick="toggleStaff('${u.id}')">${u.active?'Deactivate':'Activate'}</button>${canDelete?`<button class="btn btn-sm btn-red" onclick="confirmDeleteStaff('${u.id}')" title="Permanently delete this inactive employee"><i class="ti ti-trash"></i> Delete</button>`:''}</div></td>`:''}
   </tr>`;
   }).join('');
 }
@@ -3624,40 +3262,42 @@ function filterStaff(q, role, dept) {
   });
   renderStaffTable(filtered);
 }
-async function toggleStaff(id) { 
-  const u = USERS.find(x => x.id === id);
-  if (!u) return;
+async function toggleStaff(id) {
+  const u = USERS.find(x => String(x.id) === String(id));
+  if (!u || !can('manage_staff')) return;
   const newActive = !u.active;
-  USERS = USERS.map(x => x.id === id ? { ...x, active: newActive } : x); 
-  saveUsers();
-  pgStaff(); 
-  toast('Staff status updated.', 'ok'); 
-  
-  if (USE_API) {
+  if (staffProfileUsesServer()) {
     try {
-      await fetch(`${API_BASE}/staff/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: u.name,
-          email: u.email,
-          role: u.role,
-          dept: u.dept,
-          pos: u.pos,
-          active: newActive
-        })
+      const updated = await requestStaffProfile(u.id, {
+        name: u.name,
+        email: u.email,
+        role: u.role,
+        dept: u.dept,
+        pos: u.pos,
+        phone: u.phone || '',
+        active: newActive,
       });
-    } catch (e) {
-      console.error('Staff toggle sync error:', e);
+      USERS = USERS.map(x => String(x.id) === String(id) ? updated : x);
+    } catch (error) {
+      toast(`Could not update staff status. ${error.message}`, 'err');
+      return;
     }
+  } else {
+    USERS = USERS.map(x => String(x.id) === String(id) ? { ...x, active: newActive } : x);
   }
+  saveUsers();
+  pgStaff();
+  toast(`${u.name} marked ${newActive ? 'Active' : 'Inactive'}.`, 'ok');
 }
 
 function confirmDeleteStaff(id) {
-  const u = USERS.find(x => x.id === id);
+  const u = USERS.find(x => String(x.id) === String(id));
   if (!u) return;
   if (u.active) { toast('Only inactive/deactivated employees can be deleted.', 'err'); return; }
-  if (CU.role !== 'principal_owner' && CU.role !== 'administrator') { toast('Access Denied: Only Administrators can delete staff records.', 'err'); return; }
+  if (!can('manage_staff') || ((u.role === 'principal_owner' || u.role === 'administrator') && !isAdmin())) {
+    toast('Access Denied: Only Administrators can delete this account.', 'err');
+    return;
+  }
   
   openModal('⚠️ Permanently Delete Employee', `
     <div style="text-align:center;padding:10px 0">
@@ -3690,42 +3330,45 @@ function confirmDeleteStaff(id) {
 }
 
 async function permanentDeleteStaff(id) {
-  const u = USERS.find(x => x.id === id);
+  const u = USERS.find(x => String(x.id) === String(id));
   if (!u) return;
-  
-  // Remove from USERS
-  USERS = USERS.filter(x => x.id !== id);
-  saveUsers();
-  if (USE_API) {
+
+  if (staffProfileUsesServer()) {
     try {
-      await fetch(`${API_BASE}/staff/${id}`, { method: 'DELETE' });
-    } catch (e) { console.error('Staff delete sync error:', e); }
+      const r = await sbFetch(`${API_BASE}/staff/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        toast(data.error || 'Could not delete staff member.', 'err');
+        return;
+      }
+    } catch (e) {
+      toast('Connection error deleting staff member.', 'err');
+      return;
+    }
   }
-  
-  // Remove schedule data
-  if (SCHEDULE.shifts[id]) {
-    delete SCHEDULE.shifts[id];
-    saveSchedule();
-  }
-  
+
+  // Remove from USERS
+  USERS = USERS.filter(x => String(x.id) !== String(id));
+  saveUsers();
+
   // Remove clock data
   if (CLOCK_DATA[id]) {
     delete CLOCK_DATA[id];
     saveClockData();
   }
-  
+
   // Remove check-in log entries
-  CHECKIN_LOG = CHECKIN_LOG.filter(l => l.uid !== id);
+  CHECKIN_LOG = CHECKIN_LOG.filter(l => String(l.uid) !== String(id));
   saveCheckinLog();
-  
+
   // Remove messages involving this user
-  MESSAGES = MESSAGES.filter(m => m.from !== id && m.to !== id);
+  MESSAGES = MESSAGES.filter(m => String(m.from) !== String(id) && String(m.to) !== String(id));
   saveMessages();
-  
+
   // Remove requests
-  REQUESTS = REQUESTS.filter(r => r.uid !== id);
+  REQUESTS = REQUESTS.filter(r => String(r.uid) !== String(id));
   saveRequests();
-  
+
   closeModal();
   pgStaff();
   toast(`Employee "${u.name}" has been permanently deleted.`, 'ok');
@@ -3735,16 +3378,12 @@ function staffProfileUsesServer() {
 }
 
 async function requestStaffProfile(id, changes) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (!document.cookie.split(';').some(cookie => cookie.trim().startsWith('access_token='))) {
-    const token = new URLSearchParams(window.location.search).get('access_token');
-    if (token) headers.Authorization = `Bearer ${token}`;
-  }
-  const response = await fetch(`${API_BASE}/staff/${encodeURIComponent(id)}`, {
+  const options = {
     method: changes ? 'PUT' : 'GET',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     ...(changes && { body: JSON.stringify(changes) }),
-  });
+  };
+  const response = await sbFetch(`${API_BASE}/staff/${encodeURIComponent(id)}`, options);
   const result = await response.json();
   if (!response.ok || !result.user) throw new Error(result.error || 'The server did not return a staff record.');
   return result.user;
@@ -3761,10 +3400,16 @@ async function editStaff(id) {
       return;
     }
   }
+  const canEditAdminFields = isAdmin();
+  const targetIsAdmin = u.role === 'principal_owner' || u.role === 'administrator';
+  if (targetIsAdmin && !canEditAdminFields) {
+    toast('Only Owners or Administrators can edit admin accounts.', 'err');
+    return;
+  }
   openModal('Edit Staff', `
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
       <div class="fg"><label class="fl">Full name</label><input class="fc" id="ef-name"></div>
-      <div class="fg"><label class="fl">Email</label><input class="fc" id="ef-email"></div>
+      <div class="fg"><label class="fl">Email</label><input class="fc" id="ef-email" type="email"></div>
       <div class="fg"><label class="fl">Role</label><select class="fc" id="ef-role">
         ${(function() {
           const isOwner = CU.role === 'principal_owner';
@@ -3772,7 +3417,7 @@ async function editStaff(id) {
           if (isOwner) {
             roleOptions += `<option value="principal_owner" ${u.role==='principal_owner'?'selected':''}>Principal/Owner</option>`;
             roleOptions += `<option value="administrator" ${u.role==='administrator'?'selected':''}>Administrator</option>`;
-          } else {
+          } else if (canEditAdminFields) {
             if (u.role === 'principal_owner') {
               roleOptions += `<option value="principal_owner" selected>Principal/Owner</option>`;
             } else {
@@ -3788,10 +3433,11 @@ async function editStaff(id) {
         })()}
       </select></div>
       <div class="fg"><label class="fl">Department</label><select class="fc" id="ef-dept"></select></div>
-      <div class="fg"><label class="fl">Position</label><input class="fc" id="ef-pos"></div>
-      <div class="fg"><label class="fl">Phone</label><input class="fc" id="ef-phone"></div>
-      <div class="fg"><label class="fl">New PIN (4 digits)</label><input class="fc" id="ef-pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="4" placeholder="Leave blank to keep current PIN"></div>
-      <div class="fg"><label class="fl">Password (Admins only)</label><input class="fc" id="ef-pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep current password"></div>
+      <div class="fg"><label class="fl">Position / Title</label><input class="fc" id="ef-pos"></div>
+      <div class="fg"><label class="fl">Phone</label><input class="fc" id="ef-phone" placeholder="416-555-0000"></div>
+      <div class="fg"><label class="fl">New PIN (4 digits)</label><input class="fc" id="ef-pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="4" placeholder="Leave blank to keep PIN"></div>
+      <div class="fg"><label class="fl">Status</label><select class="fc" id="ef-active"><option value="true" ${u.active!==false?'selected':''}>Active</option><option value="false" ${u.active===false?'selected':''}>Inactive</option></select></div>
+      ${canEditAdminFields ? `<div class="fg" style="grid-column:span 2"><label class="fl">Password (Admins only)</label><input class="fc" id="ef-pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep current password"></div>` : ''}
     </div>`,
     `<button class="btn btn-primary" id="ef-save" type="button"><i class="ti ti-device-floppy"></i> Save Changes</button><button class="btn" onclick="closeModal()">Cancel</button>`);
   $('modal-root').querySelector('.modal-title').textContent = `Edit Staff — ${u.name}`;
@@ -3815,9 +3461,10 @@ async function saveEditStaff(user) {
     dept: $('ef-dept').value,
     pos: $('ef-pos').value.trim(),
     phone: $('ef-phone').value.trim(),
+    active: $('ef-active').value === 'true',
   };
   const pin = $('ef-pin').value.trim();
-  const password = $('ef-pass').value;
+  const password = $('ef-pass')?.value || '';
   if (!changes.name || !changes.email) {
     toast('Name and email are required.', 'err');
     return;
@@ -3852,11 +3499,13 @@ async function saveEditStaff(user) {
   }
 }
 function showAddStaff() {
+  if (!can('manage_staff')) { toast('Access Denied.', 'err'); return; }
+  const canCreateAdmin = isAdmin();
   openModal('Add New Staff Member', `
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
       <div class="fg"><label class="fl">First name</label><input class="fc" id="nf-fn" placeholder="First"></div>
       <div class="fg"><label class="fl">Last name</label><input class="fc" id="nf-ln" placeholder="Last"></div>
-      <div class="fg"><label class="fl">Email</label><input class="fc" id="nf-email" type="email" placeholder="name@greenfield.edu"></div>
+      <div class="fg"><label class="fl">Email</label><input class="fc" id="nf-email" type="email" placeholder="name@kumon.org"></div>
       <div class="fg"><label class="fl">Phone</label><input class="fc" id="nf-phone" placeholder="416-555-0000"></div>
       <div class="fg"><label class="fl">Role</label><select class="fc" id="nf-role">
         ${(function() {
@@ -3865,7 +3514,7 @@ function showAddStaff() {
           if (isOwner) {
             roleOptions += `<option value="principal_owner">Principal/Owner</option>`;
             roleOptions += `<option value="administrator">Administrator</option>`;
-          } else {
+          } else if (canCreateAdmin) {
             roleOptions += `<option value="administrator">Administrator</option>`;
           }
           roleOptions += `
@@ -3877,20 +3526,20 @@ function showAddStaff() {
         })()}
       </select></div>
       <div class="fg"><label class="fl">Department</label><select class="fc" id="nf-dept">${SUBJECTS.map(d=>`<option value="${d}">${d}</option>`).join('')}</select></div>
-      <div class="fg"><label class="fl">Position / Title</label><input class="fc" id="nf-pos" placeholder="e.g. Math Teacher"></div>
-      <div class="fg"><label class="fl">PIN (4 digits)</label><input class="fc" id="nf-pin" placeholder="1234" maxlength="4"></div>
-      <div class="fg"><label class="fl">Password (Admins only)</label><input class="fc" id="nf-pass" type="password" placeholder="e.g. securePass123"></div>
+      <div class="fg"><label class="fl">Position / Title</label><input class="fc" id="nf-pos" placeholder="e.g. Teaching Assistant"></div>
+      <div class="fg"><label class="fl">PIN (4 digits)</label><input class="fc" id="nf-pin" value="1111" maxlength="4" inputmode="numeric"></div>
+      ${canCreateAdmin ? `<div class="fg" style="grid-column:span 2"><label class="fl">Password (Admins only)</label><input class="fc" id="nf-pass" type="password" placeholder="Optional — for email/password login"></div>` : ''}
     </div>
     <div style="background:var(--blue-lt);border-radius:var(--r10);padding:10px 14px;font-size:12px;color:var(--blue);margin-top:4px">
-      <i class="ti ti-info-circle"></i> Staff will use their PIN on the mobile check-in screen. Admin accounts use email + password.
+      <i class="ti ti-info-circle"></i> Staff sign in using their name + 4-digit PIN (default <strong>1111</strong>).
     </div>`,
-    `<button class="btn btn-primary" onclick="saveNewStaff()"><i class="ti ti-user-plus"></i> Add Staff Member</button><button class="btn" onclick="closeModal()">Cancel</button>`);
+    `<button class="btn btn-primary" id="nf-save-btn" onclick="saveNewStaff()"><i class="ti ti-user-plus"></i> Add Staff Member</button><button class="btn" onclick="closeModal()">Cancel</button>`);
 }
 async function saveNewStaff(bypassDuplicateCheck = false) {
   const fn = $('nf-fn')?.value.trim(), ln = $('nf-ln')?.value.trim();
   if (!fn || !ln) { toast('First and last name are required.', 'err'); return; }
   const name = `${fn} ${ln}`;
-  
+
   if (!bypassDuplicateCheck) {
     const duplicate = USERS.find(u => u.name.trim().toLowerCase() === name.toLowerCase() && u.active);
     if (duplicate) {
@@ -3906,55 +3555,52 @@ async function saveNewStaff(bypassDuplicateCheck = false) {
             <strong>Existing profile:</strong> ${duplicate.pos} · ${duplicate.dept} Department
           </div>
         </div>`,
-        `<button class="btn btn-red" onclick="deleteAndConfirmAddStaff('${duplicate.name}', ${duplicate.id})"><i class="ti ti-trash"></i> Delete Duplicate & Add New</button>
+        `<button class="btn btn-red" onclick="deleteAndConfirmAddStaff('${duplicate.name}', '${duplicate.id}')"><i class="ti ti-trash"></i> Delete Duplicate & Add New</button>
          <button class="btn" onclick="closeModal()">Keep Existing / Rename</button>`);
       return;
     }
   }
 
-  const pin = $('nf-pin')?.value || '0000';
-  if (pin.length !== 4 || isNaN(pin)) { toast('PIN must be exactly 4 digits.', 'err'); return; }
+  const pin = $('nf-pin')?.value.trim() || '1111';
+  if (!/^\d{4}$/.test(pin)) { toast('PIN must be exactly 4 digits.', 'err'); return; }
   const email = $('nf-email')?.value.trim();
   if (!email) { toast('Email is required.', 'err'); return; }
   const password = $('nf-pass')?.value || '';
   const role = $('nf-role')?.value || 'staff';
   const dept = $('nf-dept')?.value || 'Administration';
-  const pos  = $('nf-pos')?.value || '';
-  const phone = $('nf-phone')?.value || '';
+  const pos  = $('nf-pos')?.value.trim() || '';
+  const phone = $('nf-phone')?.value.trim() || '';
   const av   = `${fn[0]}${ln[0]}`.toUpperCase();
 
-  let newId;
-  if (USE_API) {
-    try {
-      const r = await fetch(`${API_BASE}/staff`, {
+  const btn = $('nf-save-btn');
+  if (btn) btn.disabled = true;
+  let newUser;
+  try {
+    if (staffProfileUsesServer()) {
+      const r = await sbFetch(`${API_BASE}/staff`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, email, pin, password, role, dept, pos, av })
+        body: JSON.stringify({ name, email, pin, password, role, dept, pos, phone, av }),
       });
       const data = await r.json();
       if (!r.ok) { toast(data.error || 'Failed to add staff.', 'err'); return; }
-      newId = data.id; // DB-generated integer ID
-    } catch (e) { toast('Connection error saving staff.', 'err'); return; }
-  } else {
-    newId = Date.now();
+      newUser = data.user || { id: data.id, name, email, role, dept, has_pin: true, phone, pos, av, active: true };
+    } else {
+      newUser = { id: Date.now(), name, email, role, dept, pin, password, has_pin: true, phone, pos, av, active: true };
+    }
+  } catch (e) {
+    toast('Connection error saving staff.', 'err');
+    return;
+  } finally {
+    if (btn) btn.disabled = false;
   }
 
-  USERS.push({ id: newId, name, email, role, dept, pin: USE_API ? '****' : pin, password, phone, pos, av, active: true });
-  
-  // Allocate default schedule slots
-  SCHEDULE.shifts[newId] = {};
-  DAYS.forEach(d => {
-    SCHEDULE.shifts[newId][d] = { type: 'Off', start: null, end: null, location: 'Office', notes: '', ack: false };
-  });
-  
+  USERS.push(newUser);
   saveUsers();
-  saveSchedule();
-  
-  const newUser = USERS.find(x => x.id === newId);
   closeModal();
   pgStaff();
   toast(`${name} added to the team!`, 'ok');
-  
+
   // Trigger welcome email simulation — pass raw PIN before API mode masks it
   setTimeout(() => showWelcomeEmail(newUser, pin), 400);
 }
@@ -4524,49 +4170,73 @@ async function postAnnouncement() {
 // ═══════════════════════════════════════════════════════════════════════════
 // PAGE: REPORTS
 // ═══════════════════════════════════════════════════════════════════════════
-function pgReports() {
-  const staff = USERS.filter(u => u.role === 'staff' || u.role === 'office_assistant');
-  const getH = uid => DAYS.reduce((a,d) => a + getShiftHours(SCHEDULE.shifts[uid]?.[d]), 0);
-  const totalH = staff.reduce((a,u)=>a+getH(u.id),0);
-  const gpsVerified = CHECKIN_LOG.filter(l=>l.gpsOK).length;
-  const overrides = CHECKIN_LOG.filter(l=>l.gpsOK===false).length;
-  const acks = Object.values(SCHEDULE.shifts).reduce((a,s)=>a+Object.values(s).filter(sh=>sh.ack).length,0);
-  const total_shifts = Object.values(SCHEDULE.shifts).reduce((a,s)=>a+Object.values(s).length,0);
+async function pgReports() {
+  const staff = USERS.filter(u => u.active !== false && (u.role === 'staff' || u.role === 'office_assistant'));
+  const monthStr = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+  const mb = attMonthBounds(0);
+  let monthSnap = null;
+  let ledger = null;
+  if (USE_API) {
+    try {
+      [monthSnap, ledger] = await Promise.all([
+        requestScheduling(`/month?month=${monthStr}`).catch(() => null),
+        requestStaffAttendance(`/ledger?start=${mb.start}&end=${mb.end}`).catch(() => null),
+      ]);
+    } catch (_) {}
+  }
+
+  const summaryMap = new Map((ledger?.summaries || []).map(s => [String(s.staffId), s]));
+  const getH = uid => {
+    const s = summaryMap.get(String(uid));
+    if (s) return s.scheduledHours;
+    return DAYS.reduce((a, d) => a + getShiftHours(SCHEDULE.shifts[uid]?.[d]), 0);
+  };
+  const getActualH = uid => summaryMap.get(String(uid))?.actualHours || 0;
+  const totalH = staff.reduce((a, u) => a + getH(u.id), 0);
+  const totalActualH = staff.reduce((a, u) => a + getActualH(u.id), 0);
+  const punches = ledger?.punches || CHECKIN_LOG;
+  const gpsVerified = punches.filter(l => l.gpsOK).length;
+  const overrides = punches.filter(l => l.gpsOK === false).length;
+  const receipts = monthSnap?.receipts || [];
+  const acks = receipts.length ? receipts.filter(r => r.acknowledged_at).length : Object.values(SCHEDULE.shifts || {}).reduce((a, s) => a + Object.values(s || {}).filter(sh => sh.ack).length, 0);
+  const total_receipts = receipts.length || Object.values(SCHEDULE.shifts || {}).reduce((a, s) => a + Object.values(s || {}).length, 0);
+  const periodLbl = monthSnap?.month_label || 'this month';
 
   $('content-area').innerHTML = `
     <div class="g4" style="margin-bottom:22px">
-      <div class="metric"><div class="metric-label"><i class="ti ti-users"></i> Total Staff</div><div class="metric-val" style="color:var(--blue)">${staff.length}</div><div class="metric-sub">${USERS.filter(u=>u.role!=='staff').length} admin/manager</div></div>
-      <div class="metric"><div class="metric-label"><i class="ti ti-clock"></i> Scheduled Hours</div><div class="metric-val" style="color:var(--green)">${totalH}h</div><div class="metric-sub">this week</div></div>
-      <div class="metric"><div class="metric-label"><i class="ti ti-map-pin"></i> GPS Check-ins</div><div class="metric-val" style="color:var(--green)">${gpsVerified}</div><div class="metric-sub">${overrides} admin overrides</div></div>
-      <div class="metric"><div class="metric-label"><i class="ti ti-circle-check"></i> Shifts Acknowledged</div><div class="metric-val">${acks}/${total_shifts}</div><div class="metric-sub">${total_shifts>0?Math.round(acks/total_shifts*100):0}% acknowledgement rate</div></div>
+      <div class="metric"><div class="metric-label"><i class="ti ti-users"></i> Total Staff</div><div class="metric-val" style="color:var(--blue)">${staff.length}</div><div class="metric-sub">${USERS.filter(u=>u.active!==false&&u.role!=='staff').length} admin/manager</div></div>
+      <div class="metric"><div class="metric-label"><i class="ti ti-clock"></i> Scheduled / Actual</div><div class="metric-val" style="color:var(--green)">${totalH.toFixed(1)}h</div><div class="metric-sub">${totalActualH.toFixed(1)}h worked · ${escHtml(periodLbl)}</div></div>
+      <div class="metric"><div class="metric-label"><i class="ti ti-map-pin"></i> GPS Check-ins</div><div class="metric-val" style="color:var(--green)">${gpsVerified}</div><div class="metric-sub">${overrides} overrides/reviews</div></div>
+      <div class="metric"><div class="metric-label"><i class="ti ti-circle-check"></i> Schedule Ack</div><div class="metric-val">${acks}/${total_receipts}</div><div class="metric-sub">${total_receipts>0?Math.round(acks/total_receipts*100):0}% acknowledgement rate</div></div>
     </div>
     <div class="g2" style="margin-bottom:20px">
       <div class="card">
-        <div class="sec-title" style="margin-bottom:16px">Hours by staff member</div>
-        ${staff.map(u=>{const h=getH(u.id);const pct=Math.min(100,Math.round(h/40*100));return`
+        <div class="sec-title" style="margin-bottom:16px">Monthly hours by staff member (${escHtml(periodLbl)})</div>
+        ${staff.map(u=>{const h=getH(u.id);const ah=getActualH(u.id);const pct=Math.min(100,Math.round(h/160*100));return`
           <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
             ${mkAv(u,28)}
             <div style="flex:1;min-width:0">
-              <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
-                <span style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${u.name.split(' ')[0]} ${u.name.split(' ').pop()}</span>
-                <span style="font-weight:700;color:${h>40?'var(--red)':'var(--tx)'};flex-shrink:0;margin-left:8px">${h}h</span>
+              <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:4px">
+                <span style="font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(u.name)}</span>
+                <span style="font-weight:700;color:${h>160?'var(--red)':'var(--tx)'};flex-shrink:0;white-space:nowrap">${h.toFixed(1)}h <span style="font-weight:500;color:var(--tx-3)">(${ah.toFixed(1)}h actual)</span></span>
               </div>
-              <div class="progress-wrap"><div class="progress-fill" style="width:${pct}%;background:${h>40?'var(--red)':'var(--green)'}"></div></div>
+              <div class="progress-wrap"><div class="progress-fill" style="width:${pct}%;background:${h>160?'var(--red)':'var(--green)'}"></div></div>
             </div>
           </div>`;}).join('')}
       </div>
       <div style="display:flex;flex-direction:column;gap:16px">
+        <div class="card">
           <div class="sec-title" style="margin-bottom:14px">Hours by department</div>
           ${SUBJECTS.map(dept=>{
             const ds=staff.filter(u=>u.dept===dept);if(!ds.length)return'';
             const tot=ds.reduce((a,u)=>a+getH(u.id),0);const col=getSubjectColor(dept);
-            const pct=Math.min(100,Math.round(tot/40));
+            const pct=Math.min(100,Math.round(tot/Math.max(1,totalH)*100));
             return`<div style="display:flex;align-items:center;gap:10px;margin-bottom:11px">
               <div style="width:10px;height:10px;border-radius:50%;background:${col};flex-shrink:0"></div>
               <div style="flex:1">
                 <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px">
-                  <span style="font-weight:500">${dept}</span>
-                  <span style="color:var(--tx-2)">${tot}h · ${ds.length} staff</span>
+                  <span style="font-weight:500">${escHtml(dept)}</span>
+                  <span style="color:var(--tx-2)">${tot.toFixed(1)}h · ${ds.length} staff</span>
                 </div>
                 <div class="progress-wrap"><div class="progress-fill" style="width:${pct}%;background:${col}"></div></div>
               </div>
@@ -4581,21 +4251,21 @@ function pgReports() {
             </div>
             <div style="flex:1;background:var(--amber-lt);border-radius:var(--r10);padding:14px;text-align:center">
               <div style="font-size:26px;font-weight:700;color:var(--amber)">${overrides}</div>
-              <div style="font-size:11px;color:var(--amber);margin-top:3px"><i class="ti ti-shield-check"></i> Admin Override</div>
+              <div style="font-size:11px;color:var(--amber);margin-top:3px"><i class="ti ti-shield-check"></i> Override / Review</div>
             </div>
           </div>
           <div style="margin-top:12px">
-            <div class="progress-wrap" style="height:10px"><div class="progress-fill" style="width:${CHECKIN_LOG.length>0?Math.round(gpsVerified/CHECKIN_LOG.length*100):0}%;background:var(--green)"></div></div>
-            <div style="font-size:11px;color:var(--tx-3);margin-top:4px">${CHECKIN_LOG.length>0?Math.round(gpsVerified/CHECKIN_LOG.length*100):0}% GPS compliance rate</div>
+            <div class="progress-wrap" style="height:10px"><div class="progress-fill" style="width:${punches.length>0?Math.round(gpsVerified/punches.length*100):0}%;background:var(--green)"></div></div>
+            <div style="font-size:11px;color:var(--tx-3);margin-top:4px">${punches.length>0?Math.round(gpsVerified/punches.length*100):0}% GPS compliance rate</div>
           </div>
         </div>
         <div class="card">
           <div class="sec-title" style="margin-bottom:14px">Shift acknowledgement</div>
           <div style="text-align:center;padding:8px 0">
-            <div style="font-size:38px;font-weight:700;color:${acks===total_shifts?'var(--green)':'var(--amber)'}">${total_shifts>0?Math.round(acks/total_shifts*100):0}%</div>
-            <div style="font-size:12px;color:var(--tx-3);margin-top:4px">${acks} of ${total_shifts} shifts acknowledged</div>
+            <div style="font-size:38px;font-weight:700;color:${acks===total_receipts?'var(--green)':'var(--amber)'}">${total_receipts>0?Math.round(acks/total_receipts*100):0}%</div>
+            <div style="font-size:12px;color:var(--tx-3);margin-top:4px">${acks} of ${total_receipts} published notices acknowledged</div>
           </div>
-          <div class="progress-wrap" style="height:10px"><div class="progress-fill" style="width:${total_shifts>0?Math.round(acks/total_shifts*100):0}%;background:${acks===total_shifts?'var(--green)':'var(--amber)'}"></div></div>
+          <div class="progress-wrap" style="height:10px"><div class="progress-fill" style="width:${total_receipts>0?Math.round(acks/total_receipts*100):0}%;background:${acks===total_receipts?'var(--green)':'var(--amber)'}"></div></div>
         </div>
       </div>
     </div>`;
@@ -4655,20 +4325,7 @@ async function saveSchedSettings() {
   // Re-derive DAYS and FULL_DAYS
   DAYS = SCHOOL.openDays;
   FULL_DAYS = DAYS.map(d => WEEKDAY_NAMES[d]);
-  
-  // Roster schedule safety sync
-  USERS.forEach(u => {
-    if (u.role === 'principal_owner' || u.role === 'administrator' || u.role === 'office_manager' || u.role === 'office_assistant' || u.role === 'staff') {
-      if (!SCHEDULE.shifts[u.id]) SCHEDULE.shifts[u.id] = {};
-      DAYS.forEach(d => {
-        if (!SCHEDULE.shifts[u.id][d]) {
-          SCHEDULE.shifts[u.id][d] = { type: 'Off', start: null, end: null, location: 'Office', notes: '', ack: false };
-        }
-      });
-    }
-  });
-  saveSchedule();
-  
+
   toast('Scheduling & Open Days settings saved!', 'ok');
   pgSettings();
 }

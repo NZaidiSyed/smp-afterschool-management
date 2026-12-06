@@ -20,7 +20,8 @@ from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 from attendance import Attendance, ensure_schema as ensure_attendance_schema
 from attendance import DEFAULT_CENTRE_TIMEZONE
-from staff_scheduling import Scheduler, SchedulingError, ensure_schema as ensure_scheduler_schema
+from staff_scheduling import Scheduler, SchedulingDenied, SchedulingError, ensure_schema as ensure_scheduler_schema
+from staff_schedule_import import apply_schedule_workbook_import, parse_schedule_workbook
 from staff_attendance import (
     StaffAttendanceError,
     build_ledger as build_staff_attendance_ledger,
@@ -1866,6 +1867,7 @@ def staff_portal_profile(row):
     staff = rowdict(row)
     name = staff.get("staff_name") or ""
     role = staff_portal_role(staff.get("role") or staff.get("role_title"))
+    has_pin = bool(staff.get("has_pin") or staff.get("pin") or staff.get("pin_hash"))
     return {
         "id": str(staff["id"]) if PG_MODE else staff["id"],
         "name": name,
@@ -1874,6 +1876,7 @@ def staff_portal_profile(row):
         "dept": staff.get("subject") or "Administration",
         "pos": staff.get("role_title") or role,
         **({"phone": staff["phone"] or ""} if "phone" in staff else {}),
+        "has_pin": has_pin,
         "av": "".join(part[0] for part in name.split()).upper()[:2],
         "active": str(staff.get("active")).lower() not in {"false", "0", "none"},
     }
@@ -1939,13 +1942,13 @@ def staff_data_snapshot(conn, staff_id=None):
                     is_manager = True
     
     if PG_MODE:
-        members = conn.execute("SELECT id::text as id, staff_name, email, role_title, role, subject, active FROM public.staff_members").fetchall()
+        members = conn.execute("SELECT id::text as id, staff_name, email, role_title, role, subject, phone, (COALESCE(pin,'') <> '' OR COALESCE(pin_hash,'') <> '') AS has_pin, active FROM public.staff_members").fetchall()
         schedules = conn.execute("SELECT * FROM public.staff_schedules WHERE week_start=%s", (week_start,)).fetchall()
         punches = conn.execute("SELECT * FROM public.staff_shift_punches").fetchall()
         requests = conn.execute("SELECT * FROM public.time_off_requests").fetchall()
         swaps = conn.execute("SELECT * FROM public.shift_swap_requests").fetchall()
     else:
-        members = conn.execute("SELECT id, staff_name, email, role_title, role, subject, active FROM staff_members").fetchall()
+        members = conn.execute("SELECT id, staff_name, email, role_title, role, subject, phone, (COALESCE(pin,'') <> '' OR COALESCE(pin_hash,'') <> '') AS has_pin, active FROM staff_members").fetchall()
         schedules = conn.execute("SELECT * FROM staff_schedules WHERE week_start=?", (week_start,)).fetchall()
         punches = conn.execute("SELECT * FROM staff_shift_punches").fetchall()
         requests = conn.execute("SELECT * FROM time_off_requests").fetchall()
@@ -1957,6 +1960,18 @@ def staff_data_snapshot(conn, staff_id=None):
     schedule = None
     publication = scheduler_publication(conn, week_start)
     if schedules or (publication and publication['published_revision']):
+        acked_staff = set()
+        if publication and publication['published_revision']:
+            try:
+                notif_table = "public.scheduler_notifications" if PG_MODE else "scheduler_notifications"
+                ack_rows = execute(
+                    conn,
+                    f"SELECT staff_id FROM {notif_table} WHERE scope=? AND week_start=? AND schedule_revision=? AND acknowledged_at IS NOT NULL",
+                    (scheduler_scope(conn), week_start, publication['published_revision']),
+                ).fetchall()
+                acked_staff = {str(r["staff_id"]) for r in ack_rows}
+            except Exception:
+                acked_staff = set()
         shifts = {}
         for s in schedules:
             d = rowdict(s)
@@ -1972,7 +1987,7 @@ def staff_data_snapshot(conn, staff_id=None):
                 "end": d["end_time"],
                 "location": d["location"],
                 "notes": "",
-                "ack": bool(d.get("acknowledged") or d.get("ack"))
+                "ack": bool(d.get("acknowledged") or d.get("ack") or sid in acked_staff)
             }
             if previous:
                 # The old dashboard has one slot per day; the builder/mobile API retain every shift.
@@ -4626,6 +4641,29 @@ class Handler(SimpleHTTPRequestHandler):
             return False
         return True
 
+    def authorize_staffbase_manage(self, conn, parsed):
+        """Authorize Centre Admin (?centre=1) or StaffBase manager/admin token."""
+        if parse_qs(parsed.query).get("centre") == ["1"]:
+            if not self.require_auth() or not self.require_permission("manage_staff"):
+                return None
+            return staff_portal_role((self.auth_access or {}).get("role"))
+        if not self.require_staffbase_auth():
+            return None
+        try:
+            table, condition, scope = self.staffbase_profile_scope(conn, self.staff_id)
+            person = execute(conn, f"SELECT role, role_title FROM {table} WHERE {condition} AND active", scope).fetchone()
+        except (TypeError, ValueError):
+            person = None
+        if person is None:
+            self.send_json({"error": "Sign in again to continue."}, 401)
+            return None
+        d = rowdict(person)
+        actor_role = staff_portal_role(d.get("role") or d.get("role_title"))
+        if actor_role not in STAFF_PORTAL_ADMIN_ROLES | {"office_manager"}:
+            self.send_json({"error": "Only administrators or office managers can manage staff."}, 403)
+            return None
+        return actor_role
+
     def handle_staffbase_get(self, parsed):
         # ── Health check ──
         if parsed.path == "/api/staffbase/health":
@@ -4639,8 +4677,10 @@ class Handler(SimpleHTTPRequestHandler):
 
         staff_profile = re.fullmatch(r"/api/staffbase/staff/([^/]+)", parsed.path)
         if staff_profile:
-            if self.require_auth() and self.require_permission("manage_staff"):
-                self.read_staffbase_profile(staff_profile.group(1))
+            with db() as conn:
+                if not self.authorize_staffbase_manage(conn, parsed):
+                    return True
+            self.read_staffbase_profile(staff_profile.group(1))
             return True
 
         if parsed.path == "/api/staffbase/session":
@@ -5277,12 +5317,15 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             if not staff_actor and not self.require_auth():
                 return
-            if write and int(self.headers.get("Content-Length", "0")) > 100000:
+            import_routes = {"/api/scheduling/import-preview", "/api/scheduling/import"}
+            max_bytes = 6 * 1024 * 1024 if parsed.path in import_routes else 100000
+            if write and int(self.headers.get("Content-Length", "0")) > max_bytes:
                 raise SchedulingError("Scheduling request is too large")
             payload = self.read_json() if write else {}
-            if not isinstance(payload, dict) or len(json.dumps(payload)) > 100000:
+            if not isinstance(payload, dict) or (parsed.path not in import_routes and len(json.dumps(payload)) > 100000):
                 raise SchedulingError("Provide a JSON object smaller than 100 KB")
-            with db() as conn:
+            import contextlib
+            with contextlib.closing(db()) as conn, conn:
                 branch = current_branch_id(conn)
                 org = current_org_id(conn)
                 if branch is None:
@@ -5295,11 +5338,15 @@ class Handler(SimpleHTTPRequestHandler):
                     leave = conn.execute("SELECT staff_id,start_date,end_date FROM time_off_requests WHERE status='approved'").fetchall()
                 staff = [{"id": str(r["id"]), "name": r["staff_name"], "role": r["role"] or r["role_title"], "email": r["email"], "active": bool(r["active"])} for r in members]
                 selected = next((r for r in staff if r["id"] == str(staff_actor) and r["active"]), None) if staff_actor else None
-                if staff_actor and selected is None:
+                manager_roles = {"owner", "admin", "administrator", "principal_owner", "principal", "office manager", "office_manager", "manager"}
+                if staff_actor and str(staff_actor) == "9999" and not PG_MODE:
+                    manager = True
+                    actor = "local-admin"
+                    actor_id = None
+                elif staff_actor and selected is None:
                     self.send_json({"ok": False, "error": "Staff account is inactive or outside this branch"}, 403)
                     return
-                manager_roles = {"owner", "admin", "administrator", "principal_owner", "principal", "office manager", "office_manager", "manager"}
-                if selected:
+                elif selected:
                     manager = str(selected["role"]).lower() in manager_roles
                     actor = selected["email"] or selected["name"]
                     actor_id = selected["id"]
@@ -5316,14 +5363,90 @@ class Handler(SimpleHTTPRequestHandler):
                 store = Scheduler(conn, f"{org or 'local'}:{branch}", staff, actor, staff_id=actor_id,
                                   manager=manager, pg=PG_MODE, leave=[{k: str(r[k]) for k in ('staff_id','start_date','end_date')} for r in leave],
                                   legacy_loader=lambda week: scheduler_legacy_draft(conn, week))
+                qs = parse_qs(parsed.query)
                 if not write and parsed.path == "/api/scheduling":
-                    week = parse_qs(parsed.query).get("week_start", [None])[0]
+                    week = qs.get("week_start", [None])[0]
                     result = store.snapshot(week)
                     result["uat"] = os.environ.get("SMP_SCHEDULING_UAT") == "1"
+                elif not write and parsed.path == "/api/scheduling/month":
+                    month_val = qs.get("month", [None])[0]
+                    result = store.month_snapshot(month_val)
+                    result["uat"] = os.environ.get("SMP_SCHEDULING_UAT") == "1"
+                elif not write and parsed.path == "/api/scheduling/calendar.ics":
+                    month_val = qs.get("month", [None])[0]
+                    week_val = qs.get("week_start", [None])[0]
+                    scope_mode = qs.get("scope", ["mine"])[0]
+                    tz_name = str(centre_timezone(conn, branch))
+                    centre_name = get_settings(conn)["staff_centre_name"]
+                    ics_bytes = store.export_ics(
+                        month_str=month_val,
+                        week_start=week_val,
+                        scope_mode=scope_mode,
+                        tz_name=tz_name,
+                        centre_name=centre_name,
+                    ).encode("utf-8")
+                    conn.commit()
+                    filename = f"smp-schedule-{week_val or month_val or 'calendar'}.ics"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/calendar; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                    self.send_header("Content-Length", str(len(ics_bytes)))
+                    self.end_headers()
+                    self.wfile.write(ics_bytes)
+                    return
+                elif write and parsed.path in {"/api/scheduling/import-preview", "/api/scheduling/import"}:
+                    if not manager:
+                        raise SchedulingDenied("Manager permission is required to import schedules")
+                    import base64
+                    raw_b64 = str(payload.get("file_b64") or "").strip()
+                    if not raw_b64:
+                        raise SchedulingError("Choose an .xlsx, .xlsm, or .csv schedule file to upload.")
+                    if "," in raw_b64 and raw_b64.startswith("data:"):
+                        raw_b64 = raw_b64.split(",", 1)[1]
+                    try:
+                        file_bytes = base64.b64decode(raw_b64, validate=True)
+                    except Exception:
+                        raise SchedulingError("Invalid uploaded file encoding.")
+                    filename = str(payload.get("filename") or "schedule.xlsx").strip()
+                    target_month = str(payload.get("target_month") or "").strip()
+                    start_week = str(payload.get("start_week") or "").strip()
+                    if parsed.path == "/api/scheduling/import-preview":
+                        result = parse_schedule_workbook(
+                            file_bytes=file_bytes,
+                            filename=filename,
+                            existing_staff=staff,
+                            target_month=target_month,
+                            start_week=start_week,
+                        )
+                    else:
+                        result = apply_schedule_workbook_import(
+                            conn=conn,
+                            pg=PG_MODE,
+                            branch_id=branch,
+                            org_id=org,
+                            existing_staff=staff,
+                            actor=actor,
+                            actor_id=actor_id,
+                            manager=manager,
+                            leave=[{k: str(r[k]) for k in ('staff_id', 'start_date', 'end_date')} for r in leave],
+                            legacy_loader=lambda week: scheduler_legacy_draft(conn, week),
+                            hash_fn=hash_bcrypt,
+                            file_bytes=file_bytes,
+                            filename=filename,
+                            target_month=target_month,
+                            start_week=start_week,
+                            mode=str(payload.get("mode") or "merge"),
+                            create_missing_staff=bool(payload.get("create_missing_staff", True)),
+                            auto_availability=bool(payload.get("auto_availability", True)),
+                        )
                 elif write:
                     actions = {"/api/scheduling/draft": store.save, "/api/scheduling/publish": store.publish,
+                               "/api/scheduling/publish-month": store.publish_month,
                                "/api/scheduling/copy-preview": lambda data: store.copy(data, preview=True),
-                               "/api/scheduling/copy": store.copy, "/api/scheduling/availability": store.availability,
+                               "/api/scheduling/copy": store.copy,
+                               "/api/scheduling/copy-month-preview": lambda data: store.copy_month(data, preview=True),
+                               "/api/scheduling/copy-month": store.copy_month,
+                               "/api/scheduling/availability": store.availability,
                                "/api/scheduling/swaps": store.request_swap, "/api/scheduling/swaps/decide": store.decide_swap,
                                "/api/scheduling/inbox": store.inbox_action}
                     action = actions.get(parsed.path)
@@ -5389,6 +5512,51 @@ class Handler(SimpleHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(content)
                     return
+                elif write and parsed.path in {"/api/scheduling/import-preview", "/api/scheduling/import"}:
+                    if not manager:
+                        raise SchedulingDenied("Manager permission is required to import schedules")
+                    import base64
+                    raw_b64 = str(payload.get("file_b64") or "").strip()
+                    if not raw_b64:
+                        raise SchedulingError("Choose an .xlsx, .xlsm, or .csv schedule file to upload.")
+                    if "," in raw_b64 and raw_b64.startswith("data:"):
+                        raw_b64 = raw_b64.split(",", 1)[1]
+                    try:
+                        file_bytes = base64.b64decode(raw_b64, validate=True)
+                    except Exception:
+                        raise SchedulingError("Invalid uploaded file encoding.")
+                    filename = str(payload.get("filename") or "schedule.xlsx").strip()
+                    target_month = str(payload.get("target_month") or "").strip()
+                    start_week = str(payload.get("start_week") or "").strip()
+                    if parsed.path == "/api/scheduling/import-preview":
+                        result = parse_schedule_workbook(
+                            file_bytes=file_bytes,
+                            filename=filename,
+                            existing_staff=staff,
+                            target_month=target_month,
+                            start_week=start_week,
+                        )
+                    else:
+                        result = apply_schedule_workbook_import(
+                            conn=conn,
+                            pg=PG_MODE,
+                            branch_id=branch,
+                            org_id=org,
+                            existing_staff=staff,
+                            actor=actor,
+                            actor_id=actor_id,
+                            manager=manager,
+                            leave=[{k: str(r[k]) for k in ('staff_id', 'start_date', 'end_date')} for r in leave],
+                            legacy_loader=lambda week: scheduler_legacy_draft(conn, week),
+                            hash_fn=hash_bcrypt,
+                            file_bytes=file_bytes,
+                            filename=filename,
+                            target_month=target_month,
+                            start_week=start_week,
+                            mode=str(payload.get("mode") or "merge"),
+                            create_missing_staff=bool(payload.get("create_missing_staff", True)),
+                            auto_availability=bool(payload.get("auto_availability", True)),
+                        )
                 elif write:
                     actions = {"/api/attendance/scan": store.scan, "/api/attendance/correct": store.correct,
                                "/api/attendance/settings": store.settings, "/api/attendance/replace-barcode": store.replace_barcode}
@@ -6306,51 +6474,84 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"ok": True})
             return True
 
-        # ── POST create staff (desktop admin → DB) ──
+        # ── POST create staff (desktop admin / manager → DB) ──
         if parsed.path == "/api/staffbase/staff":
-            payload = self.read_json()
-            name = str(payload.get("name", "")).strip()
-            email = str(payload.get("email", "")).strip()
-            pin = str(payload.get("pin", "")).strip()
-            password = str(payload.get("password", "")).strip()
-            role = str(payload.get("role", "staff")).strip()
-            dept = str(payload.get("dept", "Administration")).strip()
-            pos = str(payload.get("pos", "")).strip()
-            av = str(payload.get("av", "")).strip()
-            
-            if not name or not email or not pin:
-                self.send_json({"error": "name, email, and pin are required"}, 400)
-                return True
-            
-            pin_hash = hash_bcrypt(pin)
-            pw_hash = hash_bcrypt(password) if password else None
-            initials = av if av else "".join([part[0] for part in name.split(" ") if part]).upper()[:2]
-            colors = ["#6366f1","#0ea5e9","#10b981","#f59e0b","#ef4444","#8b5cf6","#ec4899","#14b8a6"]
-            import random
-            avatar_color = random.choice(colors)
-            db_role = "manager" if role in ["principal_owner", "administrator", "office_manager", "manager"] else "staff"
-            
             with db() as conn:
+                actor_role = self.authorize_staffbase_manage(conn, parsed)
+                if not actor_role:
+                    return True
+                payload = self.read_json()
+                name = str(payload.get("name", "")).strip()
+                email = str(payload.get("email", "")).strip()
+                pin = str(payload.get("pin", "")).strip()
+                password = str(payload.get("password", "") or "")
+                role = str(payload.get("role", "staff")).strip()
+                dept = str(payload.get("dept", "Administration")).strip() or "Administration"
+                pos = str(payload.get("pos", "")).strip()
+                phone = str(payload.get("phone", "")).strip()
+                av = str(payload.get("av", "")).strip()
+
+                if not name or not email or not pin:
+                    self.send_json({"error": "Name, email, and 4-digit PIN are required."}, 400)
+                    return True
+                if not re.fullmatch(r"[0-9]{4}", pin):
+                    self.send_json({"error": "PIN must be exactly 4 digits."}, 400)
+                    return True
+                if len(password.encode("utf-8")) > 72:
+                    self.send_json({"error": "Password must be at most 72 bytes."}, 400)
+                    return True
+
+                db_role = staff_portal_role(role)
+                if (password or db_role in STAFF_PORTAL_ADMIN_ROLES) and actor_role not in STAFF_PORTAL_ADMIN_ROLES:
+                    self.send_json({"error": "Only Owners or Administrators can create admin accounts or set passwords."}, 403)
+                    return True
+
+                pin_hash = hash_bcrypt(pin)
+                pw_hash = hash_bcrypt(password) if password else None
+                initials = av if av else "".join([part[0] for part in name.split() if part]).upper()[:2]
+                colors = ["#6366f1","#0ea5e9","#10b981","#f59e0b","#ef4444","#8b5cf6","#ec4899","#14b8a6"]
+                import random
+                avatar_color = random.choice(colors)
+                branch_id = current_branch_id(conn)
+
                 if PG_MODE:
-                    row = conn.execute(
-                        """
-                        INSERT INTO public.staff_members(organization_id, staff_name, role_title, subject, email, pin, pin_hash, password_hash, role, avatar_initials, avatar_color, active)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,true) RETURNING id
-                        """,
-                        (current_org_id(conn), name, pos, dept, email, pin, pin_hash, pw_hash, db_role, initials, avatar_color)
+                    org_id = current_org_id(conn)
+                    dup = conn.execute(
+                        "SELECT id FROM public.staff_members WHERE organization_id=%s AND branch_id=%s AND LOWER(email)=LOWER(%s)",
+                        (org_id, branch_id, email),
                     ).fetchone()
-                    new_id = str(row["id"])
-                else:
-                    cur = conn.execute(
+                    if dup:
+                        self.send_json({"error": "A staff account with that email already exists in this branch."}, 400)
+                        return True
+                    created_row = conn.execute(
                         """
-                        INSERT INTO staff_members(staff_name, role_title, subject, email, pin, pin_hash, password_hash, role, avatar_initials, avatar_color, active)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,1)
+                        INSERT INTO public.staff_members(organization_id, branch_id, staff_name, role_title, subject, phone, email, pin, pin_hash, password_hash, role, avatar_initials, avatar_color, active)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,true)
+                        RETURNING id, staff_name, email, role, subject, role_title, phone, pin, pin_hash, active
                         """,
-                        (name, pos, dept, email, pin, pin_hash, pw_hash, db_role, initials, avatar_color)
-                    )
-                    new_id = cur.lastrowid
+                        (org_id, branch_id, name, pos, dept, phone, email, pin, pin_hash, pw_hash, db_role, initials, avatar_color),
+                    ).fetchone()
+                    new_id = str(created_row["id"])
+                else:
+                    dup = conn.execute(
+                        "SELECT id FROM staff_members WHERE branch_id=? AND LOWER(email)=LOWER(?)",
+                        (branch_id, email),
+                    ).fetchone()
+                    if dup:
+                        self.send_json({"error": "A staff account with that email already exists in this branch."}, 400)
+                        return True
+                    created_row = conn.execute(
+                        """
+                        INSERT INTO staff_members(branch_id, staff_name, role_title, subject, phone, email, pin, pin_hash, password_hash, role, avatar_initials, avatar_color, active)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)
+                        RETURNING id, staff_name, email, role, subject, role_title, phone, pin, pin_hash, active
+                        """,
+                        (branch_id, name, pos, dept, phone, email, pin, pin_hash, pw_hash, db_role, initials, avatar_color),
+                    ).fetchone()
+                    new_id = created_row["id"]
                 conn.commit()
-            
+                created_profile = staff_portal_profile(created_row)
+
             # Send welcome email asynchronously/inline
             try:
                 host = self.headers.get("Host", "localhost:8765")
@@ -6361,7 +6562,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as email_err:
                 print("Failed to automatically send onboarding welcome email:", email_err)
 
-            self.send_json({"ok": True, "id": new_id})
+            self.send_json({"ok": True, "id": new_id, "user": created_profile})
             return True
 
         # ── POST Mobile: clock-in/out punch ──
@@ -7546,7 +7747,7 @@ class Handler(SimpleHTTPRequestHandler):
             with db() as conn:
                 table, condition, scope = self.staffbase_profile_scope(conn, raw_id)
                 member = execute(conn, f"""
-                    SELECT id, staff_name, email, role, subject, role_title, phone, active
+                    SELECT id, staff_name, email, role, subject, role_title, phone, pin, pin_hash, active
                     FROM {table} WHERE {condition}
                     """, scope).fetchone()
                 if member is None:
@@ -7557,7 +7758,7 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError:
             self.send_json({"error": "Invalid staff record ID."}, 400)
 
-    def update_staffbase_profile(self, raw_id):
+    def update_staffbase_profile(self, raw_id, parsed):
         try:
             payload = self.read_json()
             name = str(payload.get("name") or "").strip()
@@ -7579,17 +7780,22 @@ class Handler(SimpleHTTPRequestHandler):
                 raise ValueError("Active status must be true or false.")
 
             with db() as conn:
+                actor_role = self.authorize_staffbase_manage(conn, parsed)
+                if not actor_role:
+                    return
                 table, condition, scope = self.staffbase_profile_scope(conn, raw_id)
                 if not PG_MODE:
                     conn.execute("BEGIN IMMEDIATE")
                 lock = " FOR UPDATE" if PG_MODE else ""
-                existing = execute(conn, f"SELECT role FROM {table} WHERE {condition}{lock}", scope).fetchone()
+                existing = execute(conn, f"SELECT role, role_title FROM {table} WHERE {condition}{lock}", scope).fetchone()
                 if existing is None:
                     self.send_json({"error": "Staff member not found in this branch."}, 404)
                     return
-                if (password or role in STAFF_PORTAL_ADMIN_ROLES
-                        or staff_portal_role(existing["role"]) in STAFF_PORTAL_ADMIN_ROLES):
-                    if not self.require_permission("admin"):
+                ex_dict = rowdict(existing)
+                existing_role = staff_portal_role(ex_dict.get("role") or ex_dict.get("role_title"))
+                if (password or role in STAFF_PORTAL_ADMIN_ROLES or existing_role in STAFF_PORTAL_ADMIN_ROLES):
+                    if actor_role not in STAFF_PORTAL_ADMIN_ROLES:
+                        self.send_json({"error": "Only Owners or Administrators can edit admin accounts, admin roles, or passwords."}, 403)
                         return
 
                 initials = "".join(part[0] for part in name.split()).upper()[:2]
@@ -7603,7 +7809,7 @@ class Handler(SimpleHTTPRequestHandler):
                         password_hash=COALESCE(?, password_hash), active=COALESCE(?, active),
                         updated_at=CURRENT_TIMESTAMP
                     WHERE {condition}
-                    RETURNING id, staff_name, email, role, subject, role_title, phone, active
+                    RETURNING id, staff_name, email, role, subject, role_title, phone, pin, pin_hash, active
                     """, (name, email, role, dept, position, initials, phone, pin or None,
                           hash_bcrypt(pin) if pin else None, hash_bcrypt(password) if password else None,
                           payload.get("active"), *scope)).fetchone()
@@ -7621,9 +7827,7 @@ class Handler(SimpleHTTPRequestHandler):
         # ── PUT staff member details (from staffbase) ──
         staff_base_match = re.fullmatch(r"/api/staffbase/staff/([^/]+)", parsed.path)
         if staff_base_match:
-            if not self.require_auth() or not self.require_permission("manage_staff"):
-                return
-            self.update_staffbase_profile(staff_base_match.group(1))
+            self.update_staffbase_profile(staff_base_match.group(1), parsed)
             return
 
         # ── PUT staff notifications-seen ──
@@ -8035,24 +8239,29 @@ class Handler(SimpleHTTPRequestHandler):
         staff_base_match = re.match(r"^/api/staffbase/staff/([^/]+)$", parsed.path)
         if staff_base_match:
             staff_id = staff_base_match.group(1)
-            if not self.require_auth():
-                return
-            role_allowed = False
-            if self.auth_access:
-                u_role = str(self.auth_access.get("role") or "").lower()
-                if u_role in ["admin", "office manager", "manager", "principal_owner", "administrator", "owner"]:
-                    role_allowed = True
-            if not role_allowed:
-                self.send_json({"error": "Forbidden"}, 403)
-                return
-
-            with db() as conn:
-                if PG_MODE:
-                    conn.execute("DELETE FROM public.staff_members WHERE id=%s", (staff_id,))
-                else:
-                    conn.execute("DELETE FROM staff_members WHERE id=?", (int(staff_id),))
-                conn.commit()
-            self.send_json({"ok": True})
+            try:
+                with db() as conn:
+                    actor_role = self.authorize_staffbase_manage(conn, parsed)
+                    if not actor_role:
+                        return
+                    table, condition, scope = self.staffbase_profile_scope(conn, staff_id)
+                    existing = execute(conn, f"SELECT id, role, role_title FROM {table} WHERE {condition}", scope).fetchone()
+                    if existing is None:
+                        self.send_json({"error": "Staff member not found in this branch."}, 404)
+                        return
+                    if getattr(self, "staff_id", None) and str(self.staff_id) == str(existing["id"]):
+                        self.send_json({"error": "You cannot delete your own account."}, 400)
+                        return
+                    ex_dict = rowdict(existing)
+                    target_role = staff_portal_role(ex_dict.get("role") or ex_dict.get("role_title"))
+                    if target_role in STAFF_PORTAL_ADMIN_ROLES and actor_role not in STAFF_PORTAL_ADMIN_ROLES:
+                        self.send_json({"error": "Only Owners or Administrators can delete admin accounts."}, 403)
+                        return
+                    execute(conn, f"DELETE FROM {table} WHERE {condition}", scope)
+                    conn.commit()
+                self.send_json({"ok": True})
+            except ValueError:
+                self.send_json({"error": "Invalid staff record ID."}, 400)
             return
 
         # ── DELETE announcement ──

@@ -1,4 +1,5 @@
 """Database-backed schedule drafts, recurring availability, swaps and in-app inbox."""
+import calendar
 import json
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -31,6 +32,40 @@ def minutes(value):
     if not 0 <= hour <= 23 or not 0 <= minute <= 59:
         raise SchedulingError('Use a valid HH:MM time')
     return hour*60+minute
+
+
+def month_bounds_and_weeks(value):
+    """Return (month_str, first_day, last_day, [overlapping_mondays]) for YYYY-MM."""
+    text = str(value or '').strip()
+    if not text:
+        today = date.today()
+        text = f'{today.year:04d}-{today.month:02d}'
+    try:
+        year_s, month_s = text.split('-')
+        year, month = int(year_s), int(month_s)
+        _, last_num = calendar.monthrange(year, month)
+    except (ValueError, TypeError):
+        raise SchedulingError('Use a valid YYYY-MM month')
+    first_day = date(year, month, 1)
+    last_day = date(year, month, last_num)
+    cur = first_day - timedelta(days=first_day.weekday())
+    last_mon = last_day - timedelta(days=last_day.weekday())
+    mondays = []
+    while cur <= last_mon:
+        mondays.append(cur.isoformat())
+        cur += timedelta(days=7)
+    return f'{year:04d}-{month:02d}', first_day, last_day, mondays
+
+
+def _ics_escape(value):
+    return (
+        str(value or '')
+        .replace('\\', '\\\\')
+        .replace(';', '\\;')
+        .replace(',', '\\,')
+        .replace('\r\n', '\\n')
+        .replace('\n', '\\n')
+    )
 
 
 def compact(value):
@@ -371,3 +406,256 @@ class Scheduler:
                 'availability':availability,'swaps':swaps,'inbox':inbox,'receipts':receipts,
                 'checks':self.checks(draft) if self.manager else {'conflicts':[],'warnings':[]},
                 'audit':[dict(r) for r in self.q('SELECT * FROM scheduler_audit WHERE scope=? ORDER BY created_at DESC LIMIT 75',(self.scope,)).fetchall()] if self.manager else []}
+
+    def month_snapshot(self, month_str=None):
+        month_key, first_day, last_day, mondays = month_bounds_and_weeks(month_str)
+        first_iso, last_iso = first_day.isoformat(), last_day.isoformat()
+        weeks_out = []
+        visible_shifts = []
+        published_shifts = []
+        all_conflicts = []
+        all_warnings = []
+        receipts = []
+
+        for ws in mondays:
+            row = self.week(ws)
+            pub = json.loads(row['published_json'])
+            draft = json.loads(row['draft_json'])
+            in_month_pub = [s for s in pub if first_iso <= s['day'] <= last_iso]
+            in_month_draft = [s for s in draft if first_iso <= s['day'] <= last_iso]
+
+            if self.manager:
+                chk = self.checks(draft)
+                all_conflicts.extend(chk['conflicts'])
+                all_warnings.extend(chk['warnings'])
+                visible_shifts.extend(in_month_draft)
+                published_shifts.extend(in_month_pub)
+                if row['published_revision']:
+                    week_receipts = [
+                        dict(r)
+                        for r in self.q(
+                            'SELECT staff_id,created_at,read_at,acknowledged_at FROM scheduler_notifications WHERE scope=? AND week_start=? AND schedule_revision=?',
+                            (self.scope, ws, row['published_revision']),
+                        ).fetchall()
+                    ]
+                    receipts.extend([{'week_start': ws, **r} for r in week_receipts])
+                weeks_out.append({
+                    'week_start': ws,
+                    'revision': row['revision'],
+                    'published_revision': row['published_revision'],
+                    'published_at': row['published_at'],
+                    'has_unpublished_changes': row['draft_json'] != row['published_json'],
+                    'shift_count': len(in_month_draft),
+                    'published_shift_count': len(in_month_pub),
+                    'checks': chk,
+                })
+            else:
+                mine_pub = [s for s in in_month_pub if s['staff_id'] == self.staff_id]
+                visible_shifts.extend(mine_pub)
+                published_shifts.extend(mine_pub)
+                weeks_out.append({
+                    'week_start': ws,
+                    'revision': None,
+                    'published_revision': row['published_revision'],
+                    'published_at': row['published_at'],
+                    'has_unpublished_changes': False,
+                    'shift_count': len(mine_pub),
+                    'published_shift_count': len(mine_pub),
+                })
+
+        visible_shifts.sort(key=lambda s: (s['day'], s['start'], s['staff_id'], s['id']))
+        published_shifts.sort(key=lambda s: (s['day'], s['start'], s['staff_id'], s['id']))
+
+        return {
+            'ok': True,
+            'actor': {'name': self.actor, 'staff_id': self.staff_id, 'manager': self.manager},
+            'month': month_key,
+            'month_label': first_day.strftime('%B %Y'),
+            'first_day': first_iso,
+            'last_day': last_iso,
+            'weeks': weeks_out,
+            'shifts': visible_shifts,
+            'published_shifts': published_shifts,
+            'staff': [{'id': sid, 'name': s['name'], 'role': s.get('role', 'staff')} for sid, s in self.staff.items()],
+            'checks': {'conflicts': sorted(set(all_conflicts)), 'warnings': sorted(set(all_warnings))} if self.manager else {'conflicts': [], 'warnings': []},
+            'receipts': receipts,
+        }
+
+    def publish_month(self, payload):
+        self.require_manager()
+        month_key, _, _, mondays = month_bounds_and_weeks(payload.get('month'))
+        accept_warnings = bool(payload.get('accept_warnings'))
+        candidates = []
+        any_drafts = False
+        all_conflicts = []
+        all_warnings = []
+
+        for ws in mondays:
+            row = self.week(ws)
+            draft = json.loads(row['draft_json'])
+            if row['revision'] and draft:
+                any_drafts = True
+            if row['revision'] and (row['draft_json'] != row['published_json'] or not row['published_revision']):
+                chk = self.checks(draft)
+                all_conflicts.extend(chk['conflicts'])
+                all_warnings.extend(chk['warnings'])
+                candidates.append((ws, row, draft))
+
+        if not any_drafts:
+            raise SchedulingError('Save at least one draft shift in this month before publishing')
+        if not candidates:
+            return {'ok': True, 'month': month_key, 'weeks_published': 0, 'notifications_created': 0, 'message': 'All weeks in this month are already published with no changes.'}
+        if all_conflicts:
+            raise SchedulingError('Resolve conflicts before publishing month: ' + '; '.join(sorted(set(all_conflicts))))
+        if all_warnings and not accept_warnings:
+            raise SchedulingError('Review and explicitly accept missing-availability warnings before publishing month')
+
+        total_notifs = 0
+        for ws, row, _ in candidates:
+            res = self.publish({'week_start': ws, 'revision': row['revision'], 'accept_warnings': True}, title=f'{month_key} schedule published')
+            total_notifs += int(res.get('notifications_created') or 0)
+
+        self.audit('publish_month', {'month': month_key, 'weeks_published': len(candidates), 'warnings_accepted': accept_warnings})
+        return {
+            'ok': True,
+            'month': month_key,
+            'weeks_published': len(candidates),
+            'notifications_created': total_notifs,
+            'message': f'Published {len(candidates)} week(s) for {month_key}; in-app notifications are available.',
+        }
+
+    def copy_month(self, payload, preview=False):
+        self.require_manager()
+        src_month, src_first, src_last, src_mondays = month_bounds_and_weeks(payload.get('source_month'))
+        tgt_month, tgt_first, tgt_last, tgt_mondays = month_bounds_and_weeks(payload.get('target_month'))
+        if src_month == tgt_month:
+            raise SchedulingError('Source and target months must differ')
+        mode = payload.get('mode')
+        src_ver = payload.get('source_version')
+        if mode not in ('merge', 'replace') or src_ver not in ('published', 'draft'):
+            raise SchedulingError('Choose merge/replace and published/draft source')
+
+        src_first_iso, src_last_iso = src_first.isoformat(), src_last.isoformat()
+        tgt_first_iso, tgt_last_iso = tgt_first.isoformat(), tgt_last.isoformat()
+        offset = date.fromisoformat(tgt_mondays[0]) - date.fromisoformat(src_mondays[0])
+
+        src_shifts = []
+        for ws in src_mondays:
+            row = self.week(ws)
+            items = json.loads(row['published_json'] if src_ver == 'published' else row['draft_json'])
+            src_shifts.extend([s for s in items if src_first_iso <= s['day'] <= src_last_iso])
+        if not src_shifts:
+            raise SchedulingError(f'No shifts found in {src_month} ({src_ver})')
+
+        mapped_by_week = {ws: [] for ws in tgt_mondays}
+        for s in src_shifts:
+            new_day = date.fromisoformat(s['day']) + offset
+            new_iso = new_day.isoformat()
+            if not (tgt_first_iso <= new_iso <= tgt_last_iso):
+                continue
+            target_ws = (new_day - timedelta(days=new_day.weekday())).isoformat()
+            if target_ws in mapped_by_week:
+                mapped_by_week[target_ws].append({**s, 'id': str(uuid.uuid4()), 'day': new_iso})
+
+        all_resulting = []
+        all_conflicts = []
+        all_warnings = []
+        weeks_updated = 0
+        key_fn = lambda s: tuple(s.get(k) for k in ('staff_id', 'day', 'start', 'end', 'kind', 'location', 'break_minutes'))
+
+        for ws in tgt_mondays:
+            row = self.week(ws)
+            existing = json.loads(row['draft_json'])
+            if mode == 'replace':
+                # Preserve shifts outside tgt_month on shared boundary weeks
+                kept = [s for s in existing if not (tgt_first_iso <= s['day'] <= tgt_last_iso)]
+            else:
+                kept = list(existing)
+            keys = {key_fn(s) for s in kept}
+            added = [s for s in mapped_by_week.get(ws, []) if key_fn(s) not in keys]
+            combined = self.normalise(ws, kept + added)
+            chk = self.checks(combined)
+            all_conflicts.extend(chk['conflicts'])
+            all_warnings.extend(chk['warnings'])
+            all_resulting.extend([s for s in combined if tgt_first_iso <= s['day'] <= tgt_last_iso])
+            if not preview and (mode == 'replace' or added):
+                self.save({'week_start': ws, 'revision': row['revision'], 'shifts': combined})
+                weeks_updated += 1
+
+        if not preview:
+            self.audit('copy_month', {'source_month': src_month, 'target_month': tgt_month, 'mode': mode, 'source_version': src_ver, 'weeks_updated': weeks_updated})
+        return {
+            'ok': True,
+            'source_month': src_month,
+            'target_month': tgt_month,
+            'weeks_updated': weeks_updated,
+            'shifts': sorted(all_resulting, key=lambda s: (s['day'], s['start'], s['staff_id'])),
+            'conflicts': sorted(set(all_conflicts)),
+            'warnings': sorted(set(all_warnings)),
+        }
+
+    def export_ics(self, *, month_str=None, week_start=None, scope_mode='mine', tz_name='America/Edmonton', centre_name='SMP After School'):
+        if week_start:
+            ws = monday(week_start)
+            start_d = date.fromisoformat(ws)
+            end_d = start_d + timedelta(days=6)
+            mondays = [ws]
+            label = f'Week of {ws}'
+        else:
+            month_key, start_d, end_d, mondays = month_bounds_and_weeks(month_str)
+            label = start_d.strftime('%B %Y')
+
+        start_iso, end_iso = start_d.isoformat(), end_d.isoformat()
+        include_team = self.manager and scope_mode == 'team'
+        if not include_team and not self.staff_id:
+            raise SchedulingDenied('A linked staff profile is required to export personal shifts')
+
+        events = []
+        for ws in mondays:
+            row = self.week(ws)
+            if not row['published_revision']:
+                continue
+            for s in json.loads(row['published_json']):
+                if not (start_iso <= s['day'] <= end_iso):
+                    continue
+                if not include_team and s['staff_id'] != self.staff_id:
+                    continue
+                events.append(s)
+
+        events.sort(key=lambda s: (s['day'], s['start'], s['staff_id'], s['id']))
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        lines = [
+            'BEGIN:VCALENDAR',
+            'VERSION:2.0',
+            'PRODID:-//SMP After School//Schedule Builder//EN',
+            'CALSCALE:GREGORIAN',
+            'METHOD:PUBLISH',
+            f'X-WR-CALNAME:{_ics_escape(centre_name)} — {_ics_escape(label)}',
+            f'X-WR-TIMEZONE:{_ics_escape(tz_name)}',
+        ]
+        for s in events:
+            day_compact = s['day'].replace('-', '')
+            st_compact = s['start'].replace(':', '') + '00'
+            en_compact = s['end'].replace(':', '') + '00'
+            staff_name = self.staff.get(s['staff_id'], {}).get('name', 'Staff')
+            summary = f"{staff_name}: {s['kind']}" if include_team else f"{s['kind']} Shift"
+            if s.get('location'):
+                summary += f" ({s['location']})"
+            desc_parts = [f"Centre: {centre_name}", f"Role/Type: {s['kind']}"]
+            if int(s.get('break_minutes') or 0) > 0:
+                desc_parts.append(f"Unpaid break: {s['break_minutes']} min")
+            if s.get('notes'):
+                desc_parts.append(f"Notes: {s['notes']}")
+            lines.extend([
+                'BEGIN:VEVENT',
+                f'UID:{s["id"]}@smp-afterschools.org',
+                f'DTSTAMP:{stamp}',
+                f'DTSTART;TZID={_ics_escape(tz_name)}:{day_compact}T{st_compact}',
+                f'DTEND;TZID={_ics_escape(tz_name)}:{day_compact}T{en_compact}',
+                f'SUMMARY:{_ics_escape(summary)}',
+                *([f'LOCATION:{_ics_escape(s["location"])}'] if s.get('location') else []),
+                f'DESCRIPTION:{_ics_escape(" | ".join(desc_parts))}',
+                'END:VEVENT',
+            ])
+        lines.append('END:VCALENDAR')
+        return '\r\n'.join(lines) + '\r\n'
