@@ -21,6 +21,17 @@ import xml.etree.ElementTree as ET
 from attendance import Attendance, ensure_schema as ensure_attendance_schema
 from attendance import DEFAULT_CENTRE_TIMEZONE
 from staff_scheduling import Scheduler, SchedulingError, ensure_schema as ensure_scheduler_schema
+from staff_attendance import (
+    StaffAttendanceError,
+    build_ledger as build_staff_attendance_ledger,
+    correct_or_review_punch,
+    ensure_schema as ensure_staff_attendance_schema,
+    export_ledger_csv as export_staff_attendance_csv,
+    format_local_time,
+    parse_punch_dt,
+    record_punch as record_staff_punch,
+    set_timesheet_approval,
+)
 
 try:
     import psycopg
@@ -1624,6 +1635,7 @@ def ensure_staff_tables(conn):
             """
         )
         ensure_branch_column("announcements")
+    ensure_staff_attendance_schema(conn, pg=PG_MODE)
 
 
 # JWT & Security helpers for Staff mobile app
@@ -1905,8 +1917,11 @@ def staff_announcements(conn):
 
 def staff_data_snapshot(conn, staff_id=None):
     from datetime import datetime
+    ensure_staff_attendance_schema(conn, pg=PG_MODE)
+    branch_id = current_branch_id(conn)
+    tz_name = str(centre_timezone(conn, branch_id)) if branch_id is not None else DEFAULT_CENTRE_TIMEZONE
     week_start = get_monday_of_current_week()
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(ZoneInfo(tz_name)).date().isoformat()
     
     is_manager = False
     if staff_id:
@@ -1984,39 +1999,65 @@ def staff_data_snapshot(conn, staff_id=None):
         if not is_manager and (not staff_id or str(sid) != str(staff_id)):
             continue
         name = staff_name_map.get(sid) or "Unknown"
-        cin = d.get("clock_in")
-        cout = d.get("clock_out")
-        
-        if d.get("punch_date") == today:
-            clock_data[sid] = {
-                "clockedIn": bool(cin and not cout),
-                "clockIn": cin,
-                "clockOut": cout,
-                "gpsOK": d.get("gps_ok") or d.get("gpsok") or True
-            }
-        
+        pdate = str(d.get("punch_date") or "")[:10]
+        dt_in = parse_punch_dt(d.get("clock_in"), pdate, tz_name)
+        dt_out = parse_punch_dt(d.get("clock_out"), pdate, tz_name)
+        cin = format_local_time(dt_in) or d.get("clock_in")
+        cout = format_local_time(dt_out) or d.get("clock_out")
+        raw_gps = d.get("gps_ok")
+        if raw_gps is None:
+            raw_gps = d.get("gpsok")
+        gps_ok = True if raw_gps is None else bool(raw_gps)
+        approval_status = str(d.get("approval_status") or ("verified" if gps_ok else "pending"))
+
+        if pdate == today and approval_status != "rejected":
+            prev = clock_data.get(sid)
+            is_open = bool(cin and not cout)
+            if not prev or is_open or not prev.get("clockedIn"):
+                clock_data[sid] = {
+                    "punchId": str(d["id"]),
+                    "clockedIn": is_open,
+                    "clockIn": cin,
+                    "clockOut": cout,
+                    "in": cin,
+                    "out": cout,
+                    "status": "in" if is_open else ("out" if cout else "none"),
+                    "gpsOK": gps_ok,
+                    "approvalStatus": approval_status,
+                    "distanceM": d.get("distance_m"),
+                    "date": pdate,
+                }
+
         if cin:
             checkin_log.append({
                 "id": str(d["id"]),
+                "uid": sid,
                 "staffId": sid,
                 "name": name,
                 "time": cin,
+                "sortKey": dt_in.isoformat() if dt_in else f"{pdate} {cin}",
                 "type": "in",
-                "date": d["punch_date"],
-                "gpsOK": d.get("gps_ok") or d.get("gpsok") or True
+                "date": pdate,
+                "gpsOK": gps_ok,
+                "approvalStatus": approval_status,
+                "overrideReason": d.get("override_reason") or "",
             })
         if cout:
             checkin_log.append({
                 "id": f"{d['id']}-out",
+                "uid": sid,
                 "staffId": sid,
                 "name": name,
                 "time": cout,
+                "sortKey": dt_out.isoformat() if dt_out else f"{pdate} {cout}",
                 "type": "out",
-                "date": d["punch_date"],
-                "gpsOK": d.get("gps_ok") or d.get("gpsok") or True
+                "date": pdate,
+                "gpsOK": gps_ok,
+                "approvalStatus": approval_status,
+                "overrideReason": d.get("override_reason") or "",
             })
-            
-    checkin_log.sort(key=lambda x: x["time"] or "", reverse=True)
+
+    checkin_log.sort(key=lambda x: x.get("sortKey") or x["time"] or "", reverse=True)
 
     requests_out = []
     for r in requests:
@@ -2084,7 +2125,8 @@ def staff_data_snapshot(conn, staff_id=None):
             "otThreshold": branch_settings.get("otThreshold", 8.0),
             "openDays": branch_settings.get("openDays") or ["Tue", "Wed", "Thu", "Fri", "Sat"],
             "operatingStart": branch_settings.get("operatingStart") or settings.get("operating_start", "15:00"),
-            "operatingEnd": branch_settings.get("operatingEnd") or settings.get("operating_end", "20:00")
+            "operatingEnd": branch_settings.get("operatingEnd") or settings.get("operating_end", "20:00"),
+            "timezone": tz_name
         },
         "users": users,
         "subjects": configured_subjects(settings),
@@ -4266,6 +4308,13 @@ def attendance_scope(conn, branch_id):
 
 
 def centre_timezone(conn, branch_id):
+    has_table = (
+        execute(conn, "SELECT to_regclass('public.attendance_config') AS tbl").fetchone()["tbl"] is not None
+        if PG_MODE
+        else execute(conn, "SELECT name FROM sqlite_master WHERE type='table' AND name='attendance_config'").fetchone() is not None
+    )
+    if not has_table:
+        return ZoneInfo(DEFAULT_CENTRE_TIMEZONE)
     row = execute(conn, "SELECT timezone FROM attendance_config WHERE scope=?",
                   (attendance_scope(conn, branch_id),)).fetchone()
     return ZoneInfo(row["timezone"] if row else DEFAULT_CENTRE_TIMEZONE)
@@ -4710,38 +4759,44 @@ class Handler(SimpleHTTPRequestHandler):
                     all_completed = conn.execute("SELECT clock_in, clock_out FROM staff_shift_punches WHERE staff_id=? AND clock_in IS NOT NULL AND clock_out IS NOT NULL", (int(self.staff_id),)).fetchall()
                 
                 total = rowdict(total_row)["count"] if total_row else 0
+                branch_id = current_branch_id(conn)
+                tz_name = str(centre_timezone(conn, branch_id)) if branch_id is not None else DEFAULT_CENTRE_TIMEZONE
                 items = []
                 total_minutes = 0
                 for r in rows:
                     d = rowdict(r)
-                    cin = d.get("clock_in")
-                    cout = d.get("clock_out")
+                    pdate = str(d.get("punch_date") or "")[:10]
+                    dt_in = parse_punch_dt(d.get("clock_in"), pdate, tz_name)
+                    dt_out = parse_punch_dt(d.get("clock_out"), pdate, tz_name)
                     duration = None
-                    if cin and cout:
-                        try:
-                            t_in = datetime.fromisoformat(cin.replace("Z", "+00:00"))
-                            t_out = datetime.fromisoformat(cout.replace("Z", "+00:00"))
-                            duration = round((t_out - t_in).total_seconds() / 60)
-                        except Exception:
-                            pass
+                    if dt_in and dt_out:
+                        if dt_out < dt_in:
+                            dt_out = dt_out + timedelta(days=1)
+                        duration = max(0, round((dt_out - dt_in).total_seconds() / 60))
+                    raw_gps = d.get("gps_ok")
+                    if raw_gps is None:
+                        raw_gps = d.get("gpsok")
+                    gps_ok = True if raw_gps is None else bool(raw_gps)
                     items.append({
                         "id": d["id"],
-                        "date": d["punch_date"],
-                        "clockIn": format_time_str(cin),
-                        "clockOut": format_time_str(cout),
-                        "status": "out" if cout else ("in" if cin else "none"),
-                        "gpsOK": d.get("gps_ok") or d.get("gpsok") or True,
+                        "date": pdate,
+                        "clockIn": format_local_time(dt_in) or format_time_str(d.get("clock_in")),
+                        "clockOut": format_local_time(dt_out) or format_time_str(d.get("clock_out")),
+                        "status": "out" if d.get("clock_out") else ("in" if d.get("clock_in") else "none"),
+                        "gpsOK": gps_ok,
+                        "approvalStatus": d.get("approval_status") or ("verified" if gps_ok else "pending"),
                         "durationMinutes": duration
                     })
-                
+
                 for r in all_completed:
                     d = rowdict(r)
-                    try:
-                        t_in = datetime.fromisoformat(d["clock_in"].replace("Z", "+00:00"))
-                        t_out = datetime.fromisoformat(d["clock_out"].replace("Z", "+00:00"))
-                        total_minutes += round((t_out - t_in).total_seconds() / 60)
-                    except Exception:
-                        pass
+                    pdate = str(d.get("punch_date") or "")[:10]
+                    dt_in = parse_punch_dt(d.get("clock_in"), pdate, tz_name)
+                    dt_out = parse_punch_dt(d.get("clock_out"), pdate, tz_name)
+                    if dt_in and dt_out:
+                        if dt_out < dt_in:
+                            dt_out = dt_out + timedelta(days=1)
+                        total_minutes += max(0, round((dt_out - dt_in).total_seconds() / 60))
                 
                 self.send_json({
                     "items": items,
@@ -5052,6 +5107,9 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path.startswith("/api/scheduling"):
             self.handle_scheduling(parsed, False)
             return
+        if parsed.path.startswith("/api/staff-attendance"):
+            self.handle_staff_attendance(parsed, False)
+            return
         if parsed.path.startswith("/api/attendance"):
             self.handle_attendance(parsed, False)
             return
@@ -5350,6 +5408,304 @@ class Handler(SimpleHTTPRequestHandler):
             import traceback
             traceback.print_exc()
             self.send_json({"ok": False, "error": "Attendance could not be saved. Refresh and retry with the same scan request."}, 500)
+
+    def handle_staff_attendance(self, parsed, write):
+        try:
+            token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            centre_param = parse_qs(parsed.query).get("centre") == ["1"]
+            staff_actor = None
+            if token and not centre_param:
+                try:
+                    staff_actor = verify_jwt(token).get("staffId")
+                except Exception:
+                    staff_actor = None
+            if token and not centre_param and not staff_actor and not SUPABASE_REQUIRE_AUTH:
+                self.send_json({"ok": False, "error": "Invalid staff session. Sign in again."}, 401)
+                return
+            if not staff_actor and not self.require_auth():
+                return
+
+            if write and int(self.headers.get("Content-Length", "0")) > 65536:
+                raise StaffAttendanceError("Staff attendance request is too large")
+            payload = self.read_json() if write else {}
+            if not isinstance(payload, dict):
+                raise StaffAttendanceError("Provide a JSON object")
+
+            import contextlib
+            with contextlib.closing(db()) as conn, conn:
+                branch = current_branch_id(conn)
+                org = current_org_id(conn)
+                if branch is None:
+                    raise StaffAttendanceError("Set up the centre branch first")
+
+                if PG_MODE:
+                    members = conn.execute(
+                        "SELECT id::text AS id, staff_name, role, role_title, email, pin, pin_hash, active FROM public.staff_members WHERE branch_id=%s AND organization_id=%s",
+                        (branch, org),
+                    ).fetchall()
+                else:
+                    members = conn.execute(
+                        "SELECT id, staff_name, role, role_title, email, pin, pin_hash, active FROM staff_members WHERE branch_id=?",
+                        (branch,),
+                    ).fetchall()
+                staff_rows = [dict(r) for r in members]
+                staff_list = [
+                    {
+                        "id": str(r["id"]),
+                        "name": r.get("staff_name") or "",
+                        "role": r.get("role") or r.get("role_title") or "staff",
+                        "email": r.get("email") or "",
+                        "pin": r.get("pin"),
+                        "pin_hash": r.get("pin_hash"),
+                        "active": bool(r.get("active", 1)),
+                    }
+                    for r in staff_rows
+                ]
+                manager_roles = {"owner", "admin", "administrator", "principal_owner", "principal", "office manager", "office_manager", "manager"}
+                if staff_actor is not None:
+                    if str(staff_actor) == "9999" and not PG_MODE:
+                        manager = True
+                        actor = "local-admin"
+                        actor_id = None
+                    else:
+                        selected = next((r for r in staff_list if r["id"] == str(staff_actor) and r["active"]), None)
+                        if selected is None:
+                            self.send_json({"ok": False, "error": "Staff account is inactive or outside this branch"}, 403)
+                            return
+                        manager = str(selected["role"]).lower() in manager_roles
+                        actor = selected["email"] or selected["name"]
+                        actor_id = selected["id"]
+                else:
+                    manager = "manage_staff" in ROLE_PERMISSIONS.get(normalize_role((self.auth_access or {}).get("role")), set())
+                    actor = self.actor_email()
+                    matching = next((r for r in staff_list if str(r["email"] or "").lower() == actor.lower() and r["active"]), None)
+                    actor_id = matching["id"] if matching else None
+                    if not manager and actor_id is None:
+                        self.send_json({"ok": False, "error": "A linked staff account is required"}, 403)
+                        return
+
+                tz_name = str(centre_timezone(conn, branch))
+                branch_table = "public.branches" if PG_MODE else "branches"
+                branch_row = execute(conn, f"SELECT settings FROM {branch_table} WHERE id=?", (branch,)).fetchone()
+                b_settings = branch_settings_dict(branch_row["settings"]) if branch_row else {}
+                school_cfg = {
+                    "lat": b_settings.get("lat", 51.1447),
+                    "lng": b_settings.get("lng", -113.9672),
+                    "radius": b_settings.get("radius", 300),
+                    "otThreshold": b_settings.get("otThreshold", 40.0),
+                }
+                settings = get_settings(conn)
+                authorized_ip = str(settings.get("center_wifi_ip", "")).strip()
+                client_ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
+                scope = f"{org or 'local'}:{branch}"
+
+                if not PG_MODE:
+                    conn.execute("BEGIN IMMEDIATE")
+
+                qs = parse_qs(parsed.query)
+                if not write and parsed.path in {"/api/staff-attendance/ledger", "/api/staff-attendance/export.csv"}:
+                    if parsed.path == "/api/staff-attendance/export.csv" and not manager:
+                        self.send_json({"ok": False, "error": "Only managers can export payroll CSVs."}, 403)
+                        return
+                    today_d = datetime.now(ZoneInfo(tz_name)).date()
+                    default_start = (today_d - timedelta(days=today_d.weekday())).isoformat()
+                    default_end = (today_d - timedelta(days=today_d.weekday()) + timedelta(days=6)).isoformat()
+                    start_str = (qs.get("start") or [default_start])[0]
+                    end_str = (qs.get("end") or [default_end])[0]
+                    filter_sid = (qs.get("staff_id") or [None])[0] if manager else None
+                    ledger = build_staff_attendance_ledger(
+                        conn,
+                        pg=PG_MODE,
+                        scope=scope,
+                        org_id=org,
+                        branch_id=branch,
+                        tz_name=tz_name,
+                        start_date=start_str,
+                        end_date=end_str,
+                        actor_staff_id=actor_id,
+                        is_manager=manager,
+                        filter_staff_id=filter_sid,
+                        weekly_ot_threshold=40.0,
+                    )
+                    if parsed.path == "/api/staff-attendance/export.csv":
+                        csv_text = export_staff_attendance_csv(ledger).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/csv; charset=utf-8")
+                        self.send_header("Content-Disposition", f'attachment; filename="staff_attendance_{ledger["periodStart"]}_to_{ledger["periodEnd"]}.csv"')
+                        self.send_header("Content-Length", str(len(csv_text)))
+                        self.end_headers()
+                        self.wfile.write(csv_text)
+                        return
+                    conn.commit()
+                    self.send_json({"ok": True, **ledger})
+                    return
+
+                if write and parsed.path == "/api/staff-attendance/punch":
+                    mode = str(payload.get("mode") or "self").strip().lower()
+                    action = str(payload.get("action") or "").strip().lower()
+                    lat = payload.get("lat")
+                    lng = payload.get("lng")
+                    override_reason = str(payload.get("override_reason") or "").strip()
+
+                    if mode == "kiosk":
+                        if not manager:
+                            self.send_json({"ok": False, "error": "Kiosk terminal requires a manager session."}, 403)
+                            return
+                        target_id = str(payload.get("staff_id") or "").strip()
+                        pin = str(payload.get("pin") or "").strip()
+                        target_member = next((r for r in staff_list if r["id"] == target_id and r["active"]), None)
+                        if not target_member or not re.fullmatch(r"[0-9]{4}", pin) or not verify_staff_pin(pin, target_member.get("pin"), target_member.get("pin_hash")):
+                            self.send_json({"ok": False, "error": "Incorrect 4-digit PIN."}, 401)
+                            return
+                        punch = record_staff_punch(
+                            conn,
+                            pg=PG_MODE,
+                            org_id=org,
+                            branch_id=branch,
+                            tz_name=tz_name,
+                            school=school_cfg,
+                            target_staff_id=target_id,
+                            action=action,
+                            actor=target_member["email"] or target_member["name"],
+                            is_manager=True,
+                            lat=lat,
+                            lng=lng,
+                            override_reason=override_reason or "Centre kiosk PIN clock",
+                            source="kiosk",
+                            client_ip=client_ip,
+                            authorized_ip=authorized_ip,
+                        )
+                    elif mode == "override":
+                        if not manager:
+                            self.send_json({"ok": False, "error": "Only managers can override staff punches."}, 403)
+                            return
+                        target_id = str(payload.get("staff_id") or "").strip()
+                        if not target_id:
+                            raise StaffAttendanceError("Select a staff member.")
+                        punch = record_staff_punch(
+                            conn,
+                            pg=PG_MODE,
+                            org_id=org,
+                            branch_id=branch,
+                            tz_name=tz_name,
+                            school=school_cfg,
+                            target_staff_id=target_id,
+                            action=action,
+                            actor=actor,
+                            is_manager=True,
+                            lat=lat,
+                            lng=lng,
+                            override_reason=override_reason or f"Manual override by {actor}",
+                            source="manager_override",
+                            client_ip=client_ip,
+                            authorized_ip=authorized_ip,
+                        )
+                    else:
+                        if not actor_id:
+                            raise StaffAttendanceError("A linked staff profile is required to punch in/out.")
+                        punch = record_staff_punch(
+                            conn,
+                            pg=PG_MODE,
+                            org_id=org,
+                            branch_id=branch,
+                            tz_name=tz_name,
+                            school=school_cfg,
+                            target_staff_id=actor_id,
+                            action=action,
+                            actor=actor,
+                            is_manager=manager,
+                            lat=lat,
+                            lng=lng,
+                            override_reason=override_reason,
+                            source="mobile",
+                            client_ip=client_ip,
+                            authorized_ip=authorized_ip,
+                        )
+                    record_audit(
+                        conn,
+                        f"staff_clock_{action}",
+                        "staff_punch",
+                        punch["id"],
+                        f"Staff {punch['staffName']} clocked {action} ({punch['approvalStatus']})",
+                        after=punch,
+                        actor_email=actor,
+                    )
+                    conn.commit()
+                    self.send_json({"ok": True, "punch": punch})
+                    return
+
+                if write and parsed.path == "/api/staff-attendance/correct":
+                    if not manager:
+                        self.send_json({"ok": False, "error": "Only managers can review or edit punches."}, 403)
+                        return
+                    res = correct_or_review_punch(
+                        conn,
+                        pg=PG_MODE,
+                        org_id=org,
+                        branch_id=branch,
+                        tz_name=tz_name,
+                        actor=actor,
+                        punch_id=payload.get("punch_id"),
+                        staff_id=payload.get("staff_id"),
+                        punch_date=payload.get("punch_date"),
+                        clock_in_hhmm=payload.get("clock_in"),
+                        clock_out_hhmm=payload.get("clock_out"),
+                        action=payload.get("action", "save"),
+                        notes=payload.get("notes", ""),
+                    )
+                    record_audit(
+                        conn,
+                        "staff_punch_review",
+                        "staff_punch",
+                        str(res.get("id") or ""),
+                        f"Punch {payload.get('action', 'save')} by {actor}",
+                        after=res,
+                        actor_email=actor,
+                    )
+                    conn.commit()
+                    self.send_json({"ok": True, "result": res})
+                    return
+
+                if write and parsed.path == "/api/staff-attendance/approve":
+                    if not manager:
+                        self.send_json({"ok": False, "error": "Only managers can approve timesheets."}, 403)
+                        return
+                    staff_ids = payload.get("staff_ids") or []
+                    if not isinstance(staff_ids, list) or not staff_ids:
+                        raise StaffAttendanceError("Select at least one staff member to update approval.")
+                    res = set_timesheet_approval(
+                        conn,
+                        pg=PG_MODE,
+                        scope=scope,
+                        period_start=payload.get("period_start"),
+                        period_end=payload.get("period_end"),
+                        staff_ids=staff_ids,
+                        status=payload.get("status", "approved"),
+                        actor=actor,
+                        notes=payload.get("notes", ""),
+                    )
+                    record_audit(
+                        conn,
+                        "staff_timesheet_approval",
+                        "staff_timesheet",
+                        f"{payload.get('period_start')}..{payload.get('period_end')}",
+                        f"Timesheet status set to {res['status']} for {res['updated']} staff",
+                        after=payload,
+                        actor_email=actor,
+                    )
+                    conn.commit()
+                    self.send_json(res)
+                    return
+
+                self.send_json({"ok": False, "error": "Staff attendance route not found"}, 404)
+        except StaffAttendanceError as exc:
+            self.send_json({"ok": False, "error": str(exc)}, exc.status)
+        except (ValueError, TypeError, KeyError) as exc:
+            self.send_json({"ok": False, "error": str(exc)}, 400)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            self.send_json({"ok": False, "error": "Staff attendance operation failed. Refresh and retry."}, 500)
 
     def handle_staffbase_post(self, parsed):
         # Helper to map a staff member row to desktop format
@@ -6493,6 +6849,9 @@ class Handler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/scheduling"):
             self.handle_scheduling(parsed, True)
+            return
+        if parsed.path.startswith("/api/staff-attendance"):
+            self.handle_staff_attendance(parsed, True)
             return
         if parsed.path.startswith("/api/attendance"):
             self.handle_attendance(parsed, True)
