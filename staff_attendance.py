@@ -776,7 +776,7 @@ def build_ledger(
         dict(r)
         for r in _q(
             conn,
-            f"SELECT id, staff_name, role, role_title, subject, active, avatar_initials, avatar_color FROM {staff_table} WHERE {b_sql} ORDER BY staff_name",
+            f"SELECT id, staff_name, role, role_title, subject, hourly_rate, active, avatar_initials, avatar_color FROM {staff_table} WHERE {b_sql} ORDER BY staff_name",
             b_args,
             pg=pg,
         ).fetchall()
@@ -934,8 +934,12 @@ def build_ledger(
         actual_h = round(actual_mins / 60.0, 2)
         ot_h = round(max(0.0, actual_h - ot_cap), 2)
         regular_h = round(actual_h - ot_h, 2)
+        rate = round(float(m.get("hourly_rate") or 0.0), 2)
+        reg_pay = round(regular_h * rate, 2)
+        ot_pay = round(ot_h * rate * 1.5, 2)
+        gross_pay = round(reg_pay + ot_pay, 2)
         appr = approval_map.get(sid)
-        summaries.append({
+        summary_entry = {
             "staffId": sid,
             "staffName": m.get("staff_name") or "",
             "roleTitle": m.get("role_title") or role,
@@ -955,7 +959,15 @@ def build_ledger(
             "approvedAt": appr["approved_at"] if appr else "",
             "todayStatus": today_status.get(sid),
             "days": daily_rows,
-        })
+        }
+        if is_manager:
+            summary_entry.update({
+                "hourlyRate": rate,
+                "regularPay": reg_pay,
+                "overtimePay": ot_pay,
+                "grossPay": gross_pay,
+            })
+        summaries.append(summary_entry)
 
     return {
         "periodStart": start_d.isoformat(),
@@ -976,11 +988,11 @@ def _csv_safe(value):
     return s
 
 
-def export_ledger_csv(ledger):
+def export_ledger_csv(ledger, include_pay=False):
     """Export payroll-ready CSV summary for the ledger period."""
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow([
+    headers = [
         "Period Start",
         "Period End",
         "Staff Name",
@@ -991,6 +1003,10 @@ def export_ledger_csv(ledger):
         "Regular Hours",
         "Overtime Hours",
         "Variance Hours",
+    ]
+    if include_pay:
+        headers.extend(["Hourly Rate", "Regular Pay", "Overtime Pay (1.5x)", "Estimated Gross Pay"])
+    headers.extend([
         "Shifts Worked",
         "Shifts Scheduled",
         "Late Arrivals",
@@ -1000,8 +1016,9 @@ def export_ledger_csv(ledger):
         "Approved By",
         "Approved At",
     ])
+    writer.writerow(headers)
     for row in ledger.get("summaries", []):
-        writer.writerow([
+        out = [
             ledger["periodStart"],
             ledger["periodEnd"],
             _csv_safe(row["staffName"]),
@@ -1012,6 +1029,15 @@ def export_ledger_csv(ledger):
             f"{row['regularHours']:.2f}",
             f"{row['overtimeHours']:.2f}",
             f"{row['varianceHours']:.2f}",
+        ]
+        if include_pay:
+            out.extend([
+                f"{float(row.get('hourlyRate') or 0.0):.2f}",
+                f"{float(row.get('regularPay') or 0.0):.2f}",
+                f"{float(row.get('overtimePay') or 0.0):.2f}",
+                f"{float(row.get('grossPay') or 0.0):.2f}",
+            ])
+        out.extend([
             row["shiftsWorked"],
             row["shiftsScheduled"],
             row["lateCount"],
@@ -1021,4 +1047,5 @@ def export_ledger_csv(ledger):
             _csv_safe(row["approvedBy"]),
             row["approvedAt"],
         ])
+        writer.writerow(out)
     return buf.getvalue()

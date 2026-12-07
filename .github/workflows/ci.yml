@@ -1,0 +1,33 @@
+name: CI Verification
+
+on:
+  push:
+    branches: [main, "uat/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - name: Check Python & JS syntax
+        run: |
+          python -m py_compile app.py attendance.py staff_scheduling.py staff_schedule_import.py staff_attendance.py test_*.py
+          node --check staff-scheduler.js
+          node --check sw.js
+          python -c "import re, subprocess, os; html = open('staffbase.html', encoding='utf-8').read(); scripts = re.findall(r'<script>(.*?)</script>', html, re.S); open('/tmp/sb_check.js', 'w', encoding='utf-8').write(scripts[-1]); subprocess.run(['node', '--check', '/tmp/sb_check.js'], check=True); os.remove('/tmp/sb_check.js')"
+      - name: Run Python test suite
+        run: python -m unittest discover -s . -p "test_*.py" -v
+      - name: Run Node service worker & scanner tests
+        run: |
+          node scripts/test_service_worker.cjs
+          node scripts/test_camera_scanner.cjs

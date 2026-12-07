@@ -331,6 +331,57 @@ img{display:block;max-width:100%}
 .att-pill-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .att-day-card{border:1px solid var(--bdr);border-radius:var(--r12);padding:13px 15px;background:var(--sfc);margin-bottom:10px}
 @media print{.sidebar,.topbar,#toast-wrap,#modal-root,.no-print{display:none!important}.main-area,.content-area{overflow:visible!important;height:auto!important;padding:0!important}}
+/* Tablet responsive card view for dense multi-column Staff table */
+@media(max-width:1060px){
+  #staff-tbl.tbl-responsive, #staff-tbl.tbl-responsive tbody, #staff-tbl.tbl-responsive tr, #staff-tbl.tbl-responsive td {
+    display: block;
+    width: 100%;
+  }
+  #staff-tbl.tbl-responsive thead {
+    display: none;
+  }
+  #staff-tbl.tbl-responsive tr {
+    background: var(--sfc);
+    border: 1px solid var(--bdr);
+    border-radius: var(--r12);
+    margin-bottom: 12px;
+    padding: 14px;
+    box-shadow: var(--sh-sm);
+  }
+  #staff-tbl.tbl-responsive td {
+    padding: 8px 0;
+    border-bottom: 1px solid rgba(0,0,0,0.04);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    text-align: right;
+    font-size: 13px;
+  }
+  #staff-tbl.tbl-responsive td:last-child {
+    border-bottom: none;
+    padding-top: 12px;
+    justify-content: flex-end;
+  }
+  #staff-tbl.tbl-responsive td::before {
+    content: attr(data-label);
+    font-weight: 700;
+    text-transform: uppercase;
+    font-size: 10px;
+    color: var(--tx-3);
+    text-align: left;
+    margin-right: 16px;
+  }
+  #staff-tbl.tbl-responsive td.cell-header {
+    border-bottom: 1.5px solid var(--bdr);
+    padding-bottom: 10px;
+    margin-bottom: 6px;
+    justify-content: flex-start;
+    text-align: left;
+  }
+  #staff-tbl.tbl-responsive td.cell-header::before {
+    display: none;
+  }
+}
 /* ═══ RESPONSIVE ═════════════════════════════════════════════════════════════ */
 @media(max-width:768px){
   .sidebar{position:absolute;left:0;top:0;height:100%;z-index:50;transform:translateX(-100%);transition:transform .25s;width:260px;min-width:260px}
@@ -1360,6 +1411,9 @@ async function launchApp(u) {
   const isStaffOnly = !isManager();
   navigate(isStaffOnly ? 'schedule' : 'dashboard');
   startClock();
+  if (USE_API && !centreSession && CU?.must_change_pin) {
+    setTimeout(() => openSelfProfileModal(true), 250);
+  }
 }
 
 function doLogout() {
@@ -1399,16 +1453,76 @@ function toggleMyPin(btn) {
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// SIDEBAR & NAVIGATION
+function openSelfProfileModal(isOnboarding = false) {
+  if (!CU) return;
+  const isPendingEmail = (CU.email || '').toLowerCase().endsWith('@pending.local');
+  const intro = isOnboarding
+    ? `<div style="background:var(--amber-lt);border:1.5px solid var(--amber);border-radius:var(--r10);padding:10px 14px;font-size:12px;color:#7a4d04;margin-bottom:14px">
+        <strong>Welcome!</strong> Your account is using temporary defaults${CU.must_change_pin ? ' (PIN <code>1111</code>)' : ''}. Please set your own personal 4-digit PIN${isPendingEmail ? ' and email address' : ''}.
+      </div>`
+    : '';
+  openModal(isOnboarding ? 'Complete Your Profile & Change PIN' : 'My Profile & Security PIN', `
+    ${intro}
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="fg" style="grid-column:span 2"><label class="fl">Email Address</label><input class="fc" id="sp-email" type="email" value="${escHtml(CU.email || '')}" placeholder="you@example.com"></div>
+      <div class="fg"><label class="fl">Phone Number</label><input class="fc" id="sp-phone" value="${escHtml(CU.phone || '')}" placeholder="403-555-0000"></div>
+      <div class="fg"><label class="fl">New 4-Digit PIN</label><input class="fc" id="sp-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="new-password" placeholder="${CU.must_change_pin ? 'Required (not 1111)' : 'Leave blank to keep'}"></div>
+    </div>
+    <div style="font-size:11.5px;color:var(--tx-3);margin-top:4px">
+      Choose any 4-digit PIN except <code>1111</code>. Changes take effect immediately for Clock In &amp; My Schedule.
+    </div>`,
+    `<button class="btn btn-primary" id="sp-save" onclick="saveSelfProfile(${Boolean(isOnboarding)})"><i class="ti ti-device-floppy"></i> Save Profile &amp; PIN</button>${isOnboarding ? '<button class="btn" onclick="closeModal()">Remind me later</button>' : '<button class="btn" onclick="closeModal()">Cancel</button>'}`);
+}
+
+async function saveSelfProfile(isOnboarding = false) {
+  const email = $('sp-email')?.value.trim();
+  const phone = $('sp-phone')?.value.trim() || '';
+  const new_pin = $('sp-pin')?.value.trim() || '';
+  if (!email) { toast('Email address is required.', 'err'); return; }
+  if (isOnboarding && CU?.must_change_pin && !new_pin) {
+    toast('Please enter a new 4-digit PIN (not 1111).', 'err');
+    return;
+  }
+  if (new_pin && (!/^\d{4}$/.test(new_pin) || new_pin === '1111')) {
+    toast('Choose a personal 4-digit PIN other than 1111.', 'err');
+    return;
+  }
+  const btn = $('sp-save');
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await sbFetch(`${API_BASE}/self-profile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, phone, ...(new_pin && { new_pin }) }),
+    });
+    const res = await resp.json();
+    if (!resp.ok || !res.user) {
+      toast(res.error || 'Could not update your profile.', 'err');
+      return;
+    }
+    CU = { ...CU, ...res.user };
+    USERS = USERS.map(u => String(u.id) === String(CU.id) ? { ...u, ...res.user } : u);
+    saveUsers();
+    closeModal();
+    buildSidebar();
+    toast('Your profile and PIN have been updated!', 'ok');
+  } catch (e) {
+    toast('Connection error updating profile.', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
 // ═══════════════════════════════════════════════════════════════════════════
 function buildSidebar() {
   // User card
   $('sb-user').innerHTML = `
     ${mkAv(CU, 38)}
-    <div class="user-info">
+    <div class="user-info" style="min-width:0;flex:1">
       <div class="user-name">${CU.name}</div>
-      ${roleBadge(CU.role)}
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:3px">
+        ${roleBadge(CU.role)}
+        ${(!centreSession && USE_API && CU?.id) ? `<button class="btn btn-sm" onclick="openSelfProfileModal(false)" style="padding:2px 7px;font-size:10px;background:rgba(255,255,255,.12);color:#fff;border-color:rgba(255,255,255,.22)" title="Update your PIN, email, or phone"><i class="ti ti-key"></i> PIN / Profile</button>` : ''}
+      </div>
     </div>`;
 
   // The staff workspace contains the personal schedule and shared announcements.
@@ -2698,6 +2812,8 @@ async function pgTimesheets(deptFilter) {
   const totalActual = rows.reduce((a, r) => a + r.actualHours, 0);
   const totalSched = rows.reduce((a, r) => a + r.scheduledHours, 0);
   const totalOt = rows.reduce((a, r) => a + r.overtimeHours, 0);
+  const showPayCols = isAdmin() && rows.some(r => (r.hourlyRate || 0) > 0 || (r.grossPay || 0) > 0);
+  const totalGrossPay = rows.reduce((a, r) => a + (r.grossPay || 0), 0);
 
   const attentionBanner = (pendingGps > 0 || totalMissed > 0 || pendingApprovals > 0) ? `
     <div class="approval-banner">
@@ -2736,7 +2852,8 @@ async function pgTimesheets(deptFilter) {
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn btn-sm" onclick="openPunchEditModal(null, null)"><i class="ti ti-plus"></i> Add Punch</button>
-        <button class="btn btn-sm" onclick="exportTimesheetsCsv()"><i class="ti ti-file-spreadsheet"></i> Export CSV</button>
+        <button class="btn btn-sm" onclick="exportTimesheetsCsv(false)"><i class="ti ti-file-spreadsheet"></i> Export CSV</button>
+        ${isAdmin() ? `<button class="btn btn-primary btn-sm" onclick="exportTimesheetsCsv(true)"><i class="ti ti-cash"></i> Export Payroll CSV</button>` : ''}
         <button class="btn btn-sm" onclick="window.print()"><i class="ti ti-printer"></i> Print</button>
       </div>
     </div>
@@ -2745,7 +2862,9 @@ async function pgTimesheets(deptFilter) {
       <div class="metric"><div class="metric-label">Actual Hours Worked</div><div class="metric-val" style="color:var(--green)">${totalActual.toFixed(2)}h</div><div class="metric-sub">from clock punches</div></div>
       <div class="metric"><div class="metric-label">Scheduled Hours</div><div class="metric-val" style="color:var(--blue)">${totalSched.toFixed(2)}h</div><div class="metric-sub">published schedule</div></div>
       <div class="metric"><div class="metric-label">Overtime Hours</div><div class="metric-val" style="color:${totalOt > 0 ? 'var(--red)' : 'var(--tx-3)'}">${totalOt.toFixed(2)}h</div><div class="metric-sub">over 40h/week threshold</div></div>
-      <div class="metric"><div class="metric-label">Approved</div><div class="metric-val" style="color:var(--green)">${rows.filter(r => r.approvalStatus === 'approved').length}/${rows.length}</div><div class="metric-sub">for selected period</div></div>
+      ${showPayCols
+        ? `<div class="metric"><div class="metric-label">Est. Gross Payroll</div><div class="metric-val" style="color:var(--navy)">$${totalGrossPay.toFixed(2)}</div><div class="metric-sub">${rows.filter(r => r.approvalStatus === 'approved').length}/${rows.length} approved</div></div>`
+        : `<div class="metric"><div class="metric-label">Approved</div><div class="metric-val" style="color:var(--green)">${rows.filter(r => r.approvalStatus === 'approved').length}/${rows.length}</div><div class="metric-sub">for selected period</div></div>`}
     </div>
 
     <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px">
@@ -2757,12 +2876,13 @@ async function pgTimesheets(deptFilter) {
             <th style="text-align:center">Actual</th>
             <th style="text-align:center">Variance</th>
             <th style="text-align:center">Regular / OT</th>
+            ${showPayCols ? '<th style="text-align:center">Est. Pay</th>' : ''}
             <th style="text-align:center">Attendance Flags</th>
             <th style="text-align:center">Status</th>
             <th class="no-print" style="text-align:center">Actions</th>
           </tr></thead>
           <tbody>
-          ${rows.length === 0 ? '<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--tx-3)">No staff records match the current filters.</td></tr>' :
+          ${rows.length === 0 ? `<tr><td colspan="${showPayCols ? 9 : 8}" style="text-align:center;padding:24px;color:var(--tx-3)">No staff records match the current filters.</td></tr>` :
           rows.map(r => {
             const rowClass = r.approvalStatus === 'approved' ? 'ts-row-approved' : (r.pendingReviewCount + r.missedPunchCount) > 0 ? 'ts-row-pending' : '';
             const varColor = r.varianceHours > 0.25 ? 'var(--green-dk)' : r.varianceHours < -0.25 ? 'var(--amber)' : 'var(--tx-2)';
@@ -2780,6 +2900,7 @@ async function pgTimesheets(deptFilter) {
               <td style="text-align:center;font-weight:700;font-size:14px;color:var(--navy)">${r.actualHours.toFixed(2)}h</td>
               <td style="text-align:center;font-weight:600;color:${varColor}">${r.varianceHours >= 0 ? '+' : ''}${r.varianceHours.toFixed(2)}h</td>
               <td style="text-align:center;font-size:12px">${r.regularHours.toFixed(2)}h${r.overtimeHours > 0 ? ` <span style="color:var(--red);font-weight:700">+${r.overtimeHours.toFixed(2)}h OT</span>` : ''}</td>
+              ${showPayCols ? `<td style="text-align:center;font-size:12px"><strong>$${(r.grossPay || 0).toFixed(2)}</strong><div style="font-size:10.5px;color:var(--tx-3)">$${(r.hourlyRate || 0).toFixed(2)}/hr</div></td>` : ''}
               <td style="text-align:center">${flags}</td>
               <td style="text-align:center">
                 <span class="badge ${r.approvalStatus === 'approved' ? 'badge-green' : (r.actualHours > 0 || r.scheduledHours > 0) ? 'badge-gold' : 'badge-gray'}">
@@ -2956,14 +3077,15 @@ async function approveAllTimesheets() {
   }
 }
 
-async function exportTimesheetsCsv() {
+async function exportTimesheetsCsv(includePay = false) {
   try {
-    const resp = await requestStaffAttendance(`/export.csv?start=${TS_FILTER.start}&end=${TS_FILTER.end}`, { raw: true });
+    const qs = `start=${TS_FILTER.start}&end=${TS_FILTER.end}${includePay ? '&include_pay=1' : ''}`;
+    const resp = await requestStaffAttendance(`/export.csv?${qs}`, { raw: true });
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `staff_attendance_${TS_FILTER.start}_to_${TS_FILTER.end}.csv`;
+    link.download = `${includePay ? 'staff_payroll' : 'staff_attendance'}_${TS_FILTER.start}_to_${TS_FILTER.end}.csv`;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -3437,9 +3559,10 @@ async function editStaff(id) {
       <div class="fg"><label class="fl">Phone</label><input class="fc" id="ef-phone" placeholder="416-555-0000"></div>
       <div class="fg"><label class="fl">New PIN (4 digits)</label><input class="fc" id="ef-pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="4" placeholder="Leave blank to keep PIN"></div>
       <div class="fg"><label class="fl">Status</label><select class="fc" id="ef-active"><option value="true" ${u.active!==false?'selected':''}>Active</option><option value="false" ${u.active===false?'selected':''}>Inactive</option></select></div>
-      ${canEditAdminFields ? `<div class="fg" style="grid-column:span 2"><label class="fl">Password (Admins only)</label><input class="fc" id="ef-pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep current password"></div>` : ''}
+      ${canEditAdminFields ? `<div class="fg"><label class="fl">Hourly Rate ($/hr)</label><input class="fc" id="ef-rate" type="number" step="0.25" min="0" max="500" value="${Number(u.hourly_rate || 0).toFixed(2)}"></div>` : ''}
+      ${canEditAdminFields ? `<div class="fg"><label class="fl">Password (Admins only)</label><input class="fc" id="ef-pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep current password"></div>` : ''}
     </div>`,
-    `<button class="btn btn-primary" id="ef-save" type="button"><i class="ti ti-device-floppy"></i> Save Changes</button><button class="btn" onclick="closeModal()">Cancel</button>`);
+    `<button class="btn btn-primary" id="ef-save" type="button"><i class="ti ti-device-floppy"></i> Save Changes</button>${(staffProfileUsesServer() && u.email && !u.email.toLowerCase().endsWith('@pending.local')) ? `<button class="btn" type="button" onclick="resendStaffWelcome('${u.id}')"><i class="ti ti-mail"></i> Resend Welcome</button>` : ''}<button class="btn" onclick="closeModal()">Cancel</button>`);
   $('modal-root').querySelector('.modal-title').textContent = `Edit Staff — ${u.name}`;
   $('ef-name').value = u.name || '';
   $('ef-email').value = u.email || '';
@@ -3482,7 +3605,8 @@ async function saveEditStaff(user) {
 
   button.disabled = true;
   try {
-    const payload = { ...changes, ...(pin && { pin }), ...(password && { password }) };
+    const rateVal = isAdmin() && $('ef-rate') ? parseFloat($('ef-rate').value || '0') : undefined;
+    const payload = { ...changes, ...(pin && { pin }), ...(password && { password }), ...(rateVal !== undefined && !isNaN(rateVal) && { hourly_rate: rateVal }) };
     const updated = staffProfileUsesServer()
       ? await requestStaffProfile(user.id, payload)
       : { ...user, ...payload };
@@ -3496,6 +3620,19 @@ async function saveEditStaff(user) {
     toast(`Staff update failed. ${error.message}`, 'err');
   } finally {
     button.disabled = false;
+  }
+}
+async function resendStaffWelcome(id) {
+  try {
+    const resp = await sbFetch(`${API_BASE}/staff/${encodeURIComponent(id)}/welcome`, { method: 'POST' });
+    const data = await resp.json();
+    if (!resp.ok) {
+      toast(data.error || 'Could not send welcome email.', 'err');
+      return;
+    }
+    toast(data.sent ? 'Welcome instructions emailed!' : 'Welcome instructions generated in local simulation log (configure SMTP in Render for live emails).', 'ok');
+  } catch (e) {
+    toast('Failed to resend welcome email.', 'err');
   }
 }
 function showAddStaff() {
@@ -3528,6 +3665,7 @@ function showAddStaff() {
       <div class="fg"><label class="fl">Department</label><select class="fc" id="nf-dept">${SUBJECTS.map(d=>`<option value="${d}">${d}</option>`).join('')}</select></div>
       <div class="fg"><label class="fl">Position / Title</label><input class="fc" id="nf-pos" placeholder="e.g. Teaching Assistant"></div>
       <div class="fg"><label class="fl">PIN (4 digits)</label><input class="fc" id="nf-pin" value="1111" maxlength="4" inputmode="numeric"></div>
+      ${canCreateAdmin ? `<div class="fg"><label class="fl">Hourly Rate ($/hr)</label><input class="fc" id="nf-rate" type="number" step="0.25" min="0" max="500" value="0.00"></div>` : ''}
       ${canCreateAdmin ? `<div class="fg" style="grid-column:span 2"><label class="fl">Password (Admins only)</label><input class="fc" id="nf-pass" type="password" placeholder="Optional — for email/password login"></div>` : ''}
     </div>
     <div style="background:var(--blue-lt);border-radius:var(--r10);padding:10px 14px;font-size:12px;color:var(--blue);margin-top:4px">
@@ -3570,6 +3708,7 @@ async function saveNewStaff(bypassDuplicateCheck = false) {
   const dept = $('nf-dept')?.value || 'Administration';
   const pos  = $('nf-pos')?.value.trim() || '';
   const phone = $('nf-phone')?.value.trim() || '';
+  const hourly_rate = isAdmin() && $('nf-rate') ? Math.max(0, parseFloat($('nf-rate').value || '0') || 0) : 0;
   const av   = `${fn[0]}${ln[0]}`.toUpperCase();
 
   const btn = $('nf-save-btn');
@@ -3580,7 +3719,7 @@ async function saveNewStaff(bypassDuplicateCheck = false) {
       const r = await sbFetch(`${API_BASE}/staff`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, email, pin, password, role, dept, pos, phone, av }),
+        body: JSON.stringify({ name, email, pin, password, role, dept, pos, phone, hourly_rate, av }),
       });
       const data = await r.json();
       if (!r.ok) { toast(data.error || 'Failed to add staff.', 'err'); return; }
@@ -4388,6 +4527,10 @@ function pgSettings() {
           <button class="btn btn-green" onclick="saveGpsSettings()"><i class="ti ti-map-pin"></i> Save GPS Settings</button>
         </div>
         <div class="card">
+          <div class="sec-hd" style="margin-bottom:14px"><div class="sec-title"><i class="ti ti-mail" style="color:var(--blue);font-size:16px"></i> Email &amp; Onboarding Delivery</div></div>
+          <div id="settings-email-status" style="font-size:12.5px;color:var(--tx-2);margin-bottom:12px">Checking server email delivery configuration…</div>
+        </div>
+        <div class="card">
           <div class="sec-hd" style="margin-bottom:14px"><div class="sec-title"><i class="ti ti-bell" style="color:var(--amber);font-size:16px"></i> Notification Settings</div></div>
           ${[
             ['Late check-in alerts (15+ min)',true],
@@ -4451,8 +4594,8 @@ function pgSettings() {
                 ['Post announcements','✅','✅','✅','✅','❌','❌'],
                 ['View all reports','✅','✅','✅','✅','❌','❌'],
                 ['GPS override','✅','✅','✅','✅','❌','❌'],
-                ['Manage staff roster','✅','✅','❌','❌','❌','❌'],
-                ['Edit staff PINs','✅','✅','❌','❌','❌','❌'],
+                ['Manage staff roster','✅','✅','✅','❌','❌','❌'],
+                ['Edit staff PINs','✅','✅','✅','❌','❌','❌'],
                 ['Change system settings','✅','✅','❌','❌','❌','❌'],
                 ['Add admin accounts','✅','❌','❌','❌','❌','❌'],
               ].map(r=>`<tr><td>${r[0]}</td>${r.slice(1).map(v=>`<td style="text-align:center">${v}</td>`).join('')}</tr>`).join('')}
@@ -4463,6 +4606,21 @@ function pgSettings() {
     </div>`;
   $('set-school-name').value = SCHOOL.centreName || SCHOOL.name || '';
   renderSettingsSubjects();
+  const emailBox = $('settings-email-status');
+  if (emailBox) {
+    if (!USE_API) {
+      emailBox.innerHTML = '<span class="badge badge-gray">Offline Sandbox</span>';
+    } else {
+      sbFetch(`${API_BASE}/email-status`)
+        .then(r => r.json())
+        .then(s => {
+          emailBox.innerHTML = s.configured
+            ? `<span class="badge badge-green"><i class="ti ti-check"></i> Live Email Active (${escHtml(s.provider.toUpperCase())})</span><div style="font-size:11.5px;color:var(--tx-3);margin-top:6px">Onboarding &amp; welcome instructions are delivered to staff emails directly.</div>`
+            : '<span class="badge badge-gold">Local Simulation Mode</span><div style="font-size:11.5px;color:var(--tx-3);margin-top:6px">Welcome emails save locally until <code>SMTP_HOST</code> or <code>SENDGRID_API_KEY</code> is set in Render environment variables.</div>';
+        })
+        .catch(() => { emailBox.innerHTML = '<span class="badge badge-gray">Status unavailable</span>'; });
+    }
+  }
 }
 
 function renderSettingsSubjects() {
