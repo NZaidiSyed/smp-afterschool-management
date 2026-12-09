@@ -175,9 +175,21 @@ class AttendanceTests(unittest.TestCase):
         self.assertEqual(store.snapshot()['today'], '2026-10-29')
 
     def test_nonexistent_and_ambiguous_dst_corrections_rejected(self):
-        for value in ['2026-03-08T02:30', '2026-11-01T01:30']:
-            with self.assertRaises(ValueError):
-                parse_centre_time(value, ZoneInfo('America/Edmonton'))
+        zone = ZoneInfo('America/Edmonton')
+        # Historical transitions are stable even if Alberta changes its future clock rules.
+        for value, message in [
+            ('2025-03-09T02:30', 'does not exist'),
+            ('2025-11-02T01:30', 'occurs twice'),
+        ]:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
+                parse_centre_time(value, zone)
+
+        for offset, utc_hour in [('-06:00', 7), ('-07:00', 8)]:
+            with self.subTest(offset=offset):
+                self.assertEqual(
+                    parse_centre_time(f'2025-11-02T01:30{offset}', zone),
+                    datetime(2025, 11, 2, utc_hour, 30, tzinfo=UTC),
+                )
 
     def test_future_history_does_not_create_lessons(self):
         result = self.store.snapshot('2027-01-01')
