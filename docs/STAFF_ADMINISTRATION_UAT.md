@@ -41,3 +41,13 @@ Record Pass, Fail, or Blocked for each case and attach the actual result for fai
 - Approver and approval date
 
 This UAT uses a single configured branch and SQLite. Run the same critical workflow in PostgreSQL staging before production rollout. Cross-branch staff assignment, branch switching, and cross-branch conflict checks depend on a separate multi-branch implementation. Payroll amounts are estimates under the current SMP overtime configuration.
+
+## Pre-production smoke results
+
+- All 150 Python tests passed with the disposable PostgreSQL database enabled.
+- The Chromium scheduler regression passed, including publication, staff acknowledgement, shift swaps, and stale-editor rejection. The service-worker and camera-controller suites also passed.
+- The manager-to-owner timesheet workflow passed in Chromium on SQLite and PostgreSQL. It covered GPS review, missed clock-out correction, confirmed absence, approval, payroll download, export history, and reapproval after a correction.
+- Chromium phone and tablet emulation on PostgreSQL passed temporary PIN replacement, stale PIN rejection, out-of-geofence clock-in, manager review, and deactivation with historical hours retained.
+- Existing approvals created before this release need fresh review for payroll because they do not contain a snapshot of the approved inputs.
+
+The PostgreSQL tests ran against a disposable PostgreSQL 16 instance initialized with the repository's Supabase schema. Hosted Supabase sign-in and physical devices remain part of deployment-specific acceptance.

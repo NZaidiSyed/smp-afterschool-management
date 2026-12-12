@@ -5927,7 +5927,7 @@ class Handler(SimpleHTTPRequestHandler):
             desktop_role = staff_portal_role(db_role or pos_val)
                 
             return {
-                "id": d["id"],
+                "id": str(d["id"]) if PG_MODE else d["id"],
                 "name": d.get("staff_name") or "",
                 "email": d.get("email") or "",
                 "role": desktop_role,
