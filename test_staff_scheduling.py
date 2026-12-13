@@ -20,8 +20,8 @@ class SchedulingTests(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
-    def as_user(self,sid=None,manager=True,scope='org:branch',leave=None):
-        return Scheduler(self.conn,scope,STAFF,'test-manager' if manager else sid,staff_id=sid,manager=manager,leave=leave,now=datetime(2026,10,29,20,tzinfo=timezone.utc))
+    def as_user(self,sid=None,manager=True,scope='org:branch',leave=None,can_freeze=False):
+        return Scheduler(self.conn,scope,STAFF,'test-manager' if manager else sid,staff_id=sid,manager=manager,leave=leave,can_freeze=can_freeze,now=datetime(2026,10,29,20,tzinfo=timezone.utc))
 
     def shift(self,sid='a',shift_id='s1',day='2026-11-03',**changes):
         return {**dict(id=shift_id,staff_id=sid,day=day,start='15:00',end='18:00',kind='Teaching',location='Room 1'),**changes}
@@ -81,6 +81,49 @@ class SchedulingTests(unittest.TestCase):
             self.assertTrue(staff.checks([self.shift(day=day)])['conflicts'])
         self.assertFalse(staff.checks([self.shift(day='2026-11-17')])['conflicts'])
         self.assertTrue(staff.checks([self.shift(day='2026-11-08')])['warnings'])
+
+    def test_calendar_overrides_recurring_hours_and_is_atomic(self):
+        staff = self.as_user('a', False)
+        first = {'day': '2026-11-03', 'state': 'unavailable', 'revision': 0}
+        second = {'day': '2026-11-04', 'state': 'available', 'revision': 0, 'start': '15:00', 'end': '16:00'}
+        payload = {'month': '2026-11', 'days': [first, second]}
+        with self.assertRaises(SchedulingConflict):
+            staff.save_availability_days({**payload, 'days': [first, {**second, 'revision': 1}]})
+        self.assertEqual(staff.availability_month('2026-11')['days'], [])
+        with self.assertRaises(SchedulingDenied):
+            staff.save_availability_days({**payload, 'staff_id': 'b'})
+        self.assertEqual(staff.save_availability_days(payload)['days_saved'], 2)
+        coworker = self.as_user('b', False)
+        self.assertEqual(len(coworker.availability_month('2026-11')['days']), 2)
+        self.assertEqual(self.as_user('b', False, scope='other').availability_month('2026-11')['days'], [])
+        self.assertTrue(self.store.checks([self.shift()])['conflicts'])
+        staff.save_availability_days({'month': '2026-11', 'days': [{**first, 'state': 'recurring', 'revision': 1}]})
+        self.assertFalse(self.store.checks([self.shift()])['conflicts'])
+
+    def test_admin_freeze_blocks_calendar_and_recurring_changes_until_reopened(self):
+        staff = self.as_user('a', False)
+        admin = self.as_user(can_freeze=True)
+        freeze = {'month': '2026-11', 'frozen': True}
+        with self.assertRaises(SchedulingDenied):
+            staff.freeze_availability(freeze)
+        with self.assertRaises(SchedulingDenied):
+            self.store.freeze_availability(freeze)
+        admin.freeze_availability(freeze)
+        days = {'month': '2026-11', 'days': [{'day': '2026-11-03', 'state': 'unavailable', 'revision': 0}]}
+        self.assertTrue(staff.availability_month('2026-11')['frozen'])
+        self.assertFalse(staff.availability_month('2026-12')['frozen'])
+        with self.assertRaises(SchedulingConflict):
+            staff.save_availability_days(days)
+        with self.assertRaises(SchedulingConflict):
+            admin.save_availability_days({**days, 'staff_id': 'a'})
+        with self.assertRaises(SchedulingConflict):
+            staff.availability({'effective_from': '2026-10-01', 'revision': 0, 'windows': {}})
+        with self.assertRaises(SchedulingConflict):
+            staff.availability({'effective_from': '2026-01-01', 'effective_to': '2026-10-31',
+                                'revision': 1, 'windows': {}})
+        staff.availability({'effective_from': '2026-12-01', 'revision': 0, 'windows': {}})
+        admin.freeze_availability({**freeze, 'frozen': False})
+        self.assertEqual(staff.save_availability_days(days)['days_saved'], 1)
 
     def test_staff_cannot_save_publish_or_copy(self):
         staff=self.as_user('a',False)

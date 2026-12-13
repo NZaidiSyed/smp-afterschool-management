@@ -30,6 +30,7 @@ The initial local view is a local administrator. Use **Switch account** to exerc
 
 | Test user | Email | Test-only password |
 | --- | --- | --- |
+| Administrator | admin@schedule.uat | UatSchedule2026! |
 | Manager | manager@schedule.uat | UatSchedule2026! |
 | Alex | alex@schedule.uat | UatSchedule2026! |
 | Jamie | jamie@schedule.uat | UatSchedule2026! |
@@ -52,7 +53,9 @@ A source schedule for the current week is seeded with Alex and Jamie teaching Tu
 
 - Sign in as Alex. Open Weekly and Monthly and verify both show published team shifts. Verify an unpublished manager edit stays private.
 - Open Availability and select a coworker. Check that their hours can be read and their controls are disabled.
-- Select Alex and enter Effective from, optional Effective to, and hours. Effective to is inclusive. Leave it blank for an open-ended pattern, or set a later end date to repeat the same hours across weeks.
+- Use **Next availability month**. Select two dates and choose **Set availability**. Enter hours, save, and refresh. Both dates should show the new hours. Select **Use recurring hours** to remove an override. Verify that a date-specific rule is used to check publication.
+- Sign in as the administrator and **Freeze month**. Verify the grid is read-only even for the administrator, other months remain editable, and attempts to save a recurring range that overlaps the frozen month are rejected. Reopen the month and verify edits work again.
+- Open **Recurring weekly availability**. Select Alex and enter Effective from, optional Effective to, and hours. Effective to is inclusive. Leave it blank for an open-ended pattern, or set a later end date to repeat the same hours across weeks.
 - Choose **Add another week**, adjust the second week's hours, and save both ranges together. Refresh and confirm both sets of hours. Visit a date after the last range and verify the earlier recurring hours resume.
 - Managers can edit team profiles. Staff can edit their own profiles. An operations account without a linked staff profile can read schedules and availability.
 - Unknown availability gives a warning that must be accepted before publication. Unavailable hours, approved leave and overlapping shifts block publication.

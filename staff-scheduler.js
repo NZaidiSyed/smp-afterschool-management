@@ -9,6 +9,9 @@
   const mondayOfDay=dayStr=>{const d=date(dayStr);d.setDate(d.getDate()-(d.getDay()+6)%7);return iso(d);};
 
   let week=currentMonday(),month=currentMonthStr(),viewMode='week',data=null,monthData=null,rows=[],dirty=false,availabilityDirty=false,busy=false,copyPayload=null,copyMonthPayload=null,importState=null,tab='schedule',availabilitySelection=null,pendingAvailability=[];
+  let availabilityMonth=currentMonthStr(), availabilityCalendar=null;
+  const selectedAvailabilityDays=new Set();
+  $('availabilityMonth').value=availabilityMonth;
   $('weekStart').value=week;$('monthPick').value=month;$('availabilityDate').value=today;
   const staffName=id=>(data||monthData)?.staff.find(s=>s.id===id)?.name||'Archived staff';
   const summary=s=>`${s.day} · ${s.start}–${s.end} · ${s.kind}`;
@@ -53,6 +56,8 @@
   async function load(){
     data=await api('?week_start='+encodeURIComponent(week));rows=structuredClone(data.shifts);dirty=false;availabilityDirty=false;pendingAvailability=[];
     if(viewMode==='month'){monthData=await api('/month?month='+encodeURIComponent(month));}
+    selectedAvailabilityDays.clear();
+    if(tab==='availability')await fetchAvailabilityMonth();
     render();
   }
   async function loadMonthOnly(){
@@ -86,7 +91,7 @@
       $('availabilityStaff').innerHTML=data.staff.map(s=>`<option value="${safe(s.id)}">${safe(s.name)}</option>`).join('');
       const preferred=selected||data.actor.staff_id;
       if(data.staff.some(person=>person.id===preferred))$('availabilityStaff').value=preferred;
-      renderAvailability();renderSwaps();renderInbox();
+      renderAvailability();renderAvailabilityCalendar();renderSwaps();renderInbox();
     }
     if(viewMode==='month'&&monthData){renderMonth();}
     setControls();
@@ -157,9 +162,75 @@
       : `<p class="empty">No shifts ${isMgr?'drafted or published':'published'} for ${safe(monthData.month_label)}.</p>`;
   }
   function time(v){const [h,m]=v.split(':').map(Number);return h*60+m;}
+  async function fetchAvailabilityMonth() {
+    const requestedMonth=availabilityMonth;
+    const calendar=await api('/availability/month?month='+encodeURIComponent(requestedMonth));
+    if(requestedMonth===availabilityMonth)availabilityCalendar=calendar;
+  }
+
+  function availabilityForDate(staffId, day) {
+    const override=availabilityCalendar.days.find(row=>row.staff_id===staffId&&row.day===day);
+    const profile=data.availability.filter(row=>row.staff_id===staffId&&row.effective_from<=day
+      &&(!row.effective_to||row.effective_to>=day)).at(-1);
+    const weekday=(date(day).getDay()+6)%7;
+    const inherited=profile?JSON.parse(profile.windows_json)[weekday]:null;
+    return { override, windows:override?.windows??inherited };
+  }
+
+  function canEditCalendar() {
+    const staffId=$('availabilityStaff').value;
+    return Boolean(staffId&&(data.actor.manager||data.actor.staff_id===staffId)&&!availabilityCalendar?.frozen);
+  }
+
+  function renderAvailabilityCalendar() {
+    if(!availabilityCalendar||tab!=='availability')return;
+    const staffId=$('availabilityStaff').value;
+    const editable=canEditCalendar();
+    const frozen=availabilityCalendar.frozen;
+    const first=availabilityMonth+'-01', end=offsetMonth(availabilityMonth,1)+'-01';
+    $('availabilityMonthTitle').textContent=date(first).toLocaleDateString(undefined,{month:'long',year:'numeric'});
+    $('availabilityLockState').textContent=frozen?'Frozen · Read only':editable?'Open for edits':'Read only';
+    $('availabilityFreeze').hidden=!availabilityCalendar.can_freeze;
+    $('availabilityFreeze').textContent=frozen?'Reopen month':'Freeze month';
+    const cells=weekdays.map(label=>`<div class="calendar-weekday" title="${label}">${label.slice(0,3)}</div>`);
+    let day=mondayOfDay(first);
+    do{
+      if(day<first||day>=end){
+        cells.push('<div class="calendar-day outside-month" aria-hidden="true"></div>');
+      }else{
+        const {override,windows}=availabilityForDate(staffId,day);
+        const state=windows==null?'unknown':windows.length?'available':'unavailable';
+        const text=state==='available'?`${windows[0].start}–${windows[0].end}`:state==='unavailable'?'Unavailable':'No hours';
+        const recurring=windows!=null&&override?.windows==null;
+        const label=`${day}, ${text}${recurring?' (recurring)':''}`;
+        const content=`<span class="calendar-day-number" ${day===today?'aria-current="date"':''}>${date(day).getDate()}</span>
+          <span class="calendar-hours ${state}${recurring?' recurring':''}">${safe(text)}</span>`;
+        cells.push(editable
+          ?`<button type="button" class="calendar-day" data-availability-day="${day}" aria-label="${safe(label)}" aria-pressed="${selectedAvailabilityDays.has(day)}">${content}</button>`
+          :`<div class="calendar-day" aria-label="${safe(label)}">${content}</div>`);
+      }
+      day=offset(day,1);
+    }while(day<end||date(day).getDay()!==1);
+    $('availabilityCalendar').innerHTML=cells.join('');
+    updateAvailabilitySelection();
+  }
+
+  function updateAvailabilitySelection() {
+    const count=selectedAvailabilityDays.size;
+    $('availabilitySelectionActions').hidden=!count||!canEditCalendar();
+    $('availabilitySelectedCount').textContent=`${count} ${count===1?'date':'dates'} selected`;
+  }
+
+  function updateDayTimeInputs() {
+    const available=$('availabilityDayState').value==='available';
+    $('availabilityDayTimes').hidden=!available;
+    $('availabilityDayStart').disabled=$('availabilityDayEnd').disabled=!available;
+  }
+
   function renderAvailability(copiedWindows) {
     const id=$('availabilityStaff').value,effective=$('availabilityDate').value;
-    const canEdit=Boolean(id&&(data.actor.manager||data.actor.staff_id===id));
+    const canEdit=Boolean(id&&(data.actor.manager||data.actor.staff_id===id))
+      && !(availabilityCalendar?.frozen && effective.slice(0,7)===availabilityMonth);
     availabilitySelection={id,effective};
     const profile=data.availability.filter(a=>a.staff_id===id&&a.effective_from<=effective
       &&(!a.effective_to||a.effective_to>=effective)).at(-1);
@@ -369,6 +440,82 @@
   };
   $('publishMonthForm').onsubmit=event=>{event.preventDefault();operation(async()=>{const res=await api('/publish-month',{month,accept_warnings:$('acceptMonthWarnings').checked});await load();setMessage(`${res.message} ${res.notifications_created} notification(s) created.`);},'publishMonthDialog');};
 
+  function changeAvailabilityMonth(value) {
+    if(!/^\d{4}-\d{2}$/.test(value)){
+      $('availabilityMonth').value=availabilityMonth;
+      return;
+    }
+    operation(async()=>{
+      if(availabilityDirty&&!confirm('Discard unsaved recurring availability changes?')){
+        $('availabilityMonth').value=availabilityMonth;
+        return;
+      }
+      const next=await api('/availability/month?month='+encodeURIComponent(value));
+      availabilityMonth=next.month;
+      availabilityCalendar=next;
+      $('availabilityMonth').value=availabilityMonth;
+      selectedAvailabilityDays.clear();
+      pendingAvailability=[];
+      availabilityDirty=false;
+      renderAvailability();
+      renderAvailabilityCalendar();
+    });
+  }
+  $('availabilityMonth').onchange=event=>changeAvailabilityMonth(event.target.value);
+  $('availabilityPrev').onclick=()=>changeAvailabilityMonth(offsetMonth(availabilityMonth,-1));
+  $('availabilityNext').onclick=()=>changeAvailabilityMonth(offsetMonth(availabilityMonth,1));
+  $('availabilityToday').onclick=()=>changeAvailabilityMonth(currentMonthStr());
+  $('availabilityCalendar').onclick=event=>{
+    const button=event.target.closest('[data-availability-day]');
+    if(!button||!canEditCalendar())return;
+    const day=button.dataset.availabilityDay;
+    if(selectedAvailabilityDays.has(day))selectedAvailabilityDays.delete(day);
+    else selectedAvailabilityDays.add(day);
+    button.setAttribute('aria-pressed',String(selectedAvailabilityDays.has(day)));
+    updateAvailabilitySelection();
+  };
+  $('availabilityClear').onclick=()=>{selectedAvailabilityDays.clear();renderAvailabilityCalendar();};
+  $('availabilityEditDays').onclick=()=>{
+    if(!selectedAvailabilityDays.size||!canEditCalendar())return;
+    const days=[...selectedAvailabilityDays].sort();
+    const {windows}=availabilityForDate($('availabilityStaff').value,days[0]);
+    $('availabilityDaySummary').textContent=days.length===1?days[0]:`${days.length} selected dates in ${$('availabilityMonthTitle').textContent}`;
+    $('availabilityDayState').value=days.length===1&&windows?.length===0?'unavailable':'available';
+    $('availabilityDayStart').value=windows?.[0]?.start||'15:00';
+    $('availabilityDayEnd').value=windows?.[0]?.end||'20:00';
+    $('availabilityDayDialog').querySelector('.dialog-error')?.remove();
+    updateDayTimeInputs();
+    $('availabilityDayDialog').showModal();
+  };
+  $('availabilityDayState').onchange=updateDayTimeInputs;
+  $('availabilityDayForm').onsubmit=event=>{
+    event.preventDefault();
+    operation(async()=>{
+      const staffId=$('availabilityStaff').value;
+      const state=$('availabilityDayState').value;
+      const days=[...selectedAvailabilityDays].map(day=>({
+        day,state,start:$('availabilityDayStart').value,end:$('availabilityDayEnd').value,
+        revision:availabilityForDate(staffId,day).override?.revision||0
+      }));
+      const result=await api('/availability/days',{staff_id:staffId,month:availabilityMonth,days});
+      await fetchAvailabilityMonth();
+      selectedAvailabilityDays.clear();
+      renderAvailabilityCalendar();
+      setMessage(`Saved availability for ${result.days_saved} ${result.days_saved===1?'date':'dates'}.`);
+    },'availabilityDayDialog');
+  };
+  $('availabilityFreeze').onclick=()=>operation(async()=>{
+    if(availabilityDirty&&!confirm('Discard unsaved recurring availability changes?'))return;
+    const next=await api('/availability/freeze',{month:availabilityMonth,frozen:!availabilityCalendar.frozen});
+    await fetchAvailabilityMonth();
+    availabilityDirty=false;
+    pendingAvailability=[];
+    selectedAvailabilityDays.clear();
+    renderAvailability();
+    renderAvailabilityCalendar();
+    setMessage(next.frozen?'Availability frozen for this month.':'Availability reopened for this month.');
+  });
+
   $('availabilityGrid').addEventListener('input',()=>availabilityDirty=true);
   $('availabilityEnd').addEventListener('input',()=>availabilityDirty=true);
   $('refreshData').onclick=()=>{if((dirty||availabilityDirty)&&!confirm('Discard unsaved changes and refresh?'))return;operation(load);};
@@ -377,7 +524,7 @@
       $('availabilityStaff').value=availabilitySelection.id;
       return;
     }
-    pendingAvailability=[];availabilityDirty=false;renderAvailability();
+    pendingAvailability=[];availabilityDirty=false;selectedAvailabilityDays.clear();renderAvailability();renderAvailabilityCalendar();
   };
   $('availabilityDate').onchange=()=>{
     if(availabilityDirty&&!confirm('Change the date and discard edits to the current availability range?')){
@@ -429,9 +576,12 @@
     if(busy||document.hidden||!data)return;
     try {
       const fresh=await api('?week_start='+encodeURIComponent(week));
+      if(busy)return;
       if(!dirty&&!availabilityDirty&&!document.querySelector('dialog[open]')&&!document.activeElement?.closest('#availabilityForm')) {
         data=fresh;rows=structuredClone(data.shifts);
         if(viewMode==='month'){monthData=await api('/month?month='+encodeURIComponent(month));}
+        if(tab==='availability')await fetchAvailabilityMonth();
+        if(availabilityCalendar?.frozen)selectedAvailabilityDays.clear();
         render();
       } else {
         data.inbox=fresh.inbox;renderInbox();
