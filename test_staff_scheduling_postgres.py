@@ -22,8 +22,8 @@ class PostgresSchedulingTests(_Base):
         for s in STAFF:
             self.store.availability({'staff_id':s['id'],'effective_from':'2026-01-01','revision':0,'windows':{str(i):[{'start':'13:00','end':'21:00'}] for i in range(7)}})
 
-    def as_user(self,sid=None,manager=True,scope='org:branch',leave=None):
-        return Scheduler(self.conn,scope,STAFF,'test-manager' if manager else sid,staff_id=sid,manager=manager,leave=leave,pg=True,now=datetime(2026,10,29,20,tzinfo=timezone.utc))
+    def as_user(self,sid=None,manager=True,scope='org:branch',leave=None,can_freeze=False):
+        return Scheduler(self.conn,scope,STAFF,'test-manager' if manager else sid,staff_id=sid,manager=manager,leave=leave,pg=True,can_freeze=can_freeze,now=datetime(2026,10,29,20,tzinfo=timezone.utc))
 
     def tearDown(self):
         from psycopg import sql
@@ -31,7 +31,7 @@ class PostgresSchedulingTests(_Base):
 
     def test_new_tables_are_server_only(self):
         rows=self.conn.execute("SELECT relrowsecurity FROM pg_class WHERE relnamespace=(SELECT oid FROM pg_namespace WHERE nspname=current_schema()) AND relkind='r'").fetchall()
-        self.assertEqual(len(rows),6);self.assertTrue(all(r['relrowsecurity'] for r in rows))
+        self.assertEqual(len(rows),8);self.assertTrue(all(r['relrowsecurity'] for r in rows))
 
     def test_concurrent_editors_cannot_overwrite_each_other(self):
         import psycopg

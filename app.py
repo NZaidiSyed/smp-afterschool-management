@@ -4695,12 +4695,13 @@ class Handler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/staffbase/session":
             if parse_qs(parsed.query).get("centre") == ["1"]:
-                if not self.require_auth() or not self.require_permission("manage_staff"):
+                if not self.require_auth():
                     return True
                 access = self.auth_access
                 email = access.get("email") or ""
                 name = access.get("display_name") or email
-                roles = {"Owner": "principal_owner", "Admin": "administrator", "Office Manager": "office_manager"}
+                roles = {"Owner": "principal_owner", "Admin": "administrator", "Office Manager": "office_manager",
+                         "Office Assistant": "office_assistant", "Staff": "staff"}
                 self.send_json({"user": {
                     "id": email, "name": name, "email": email,
                     "role": roles[normalize_role(access.get("role"))],
@@ -5364,6 +5365,7 @@ class Handler(SimpleHTTPRequestHandler):
                 manager_roles = {"owner", "admin", "administrator", "principal_owner", "principal", "office manager", "office_manager", "manager"}
                 if staff_actor and str(staff_actor) == "9999" and not PG_MODE:
                     manager = True
+                    can_freeze = True
                     actor = "local-admin"
                     actor_id = None
                 elif staff_actor and selected is None:
@@ -5371,26 +5373,28 @@ class Handler(SimpleHTTPRequestHandler):
                     return
                 elif selected:
                     manager = str(selected["role"]).lower() in manager_roles
+                    can_freeze = staff_portal_role(selected["role"]) in STAFF_PORTAL_ADMIN_ROLES and str(selected["role"]).lower() != "manager"
                     actor = selected["email"] or selected["name"]
                     actor_id = selected["id"]
                 else:
-                    manager = "manage_staff" in ROLE_PERMISSIONS.get(normalize_role((self.auth_access or {}).get("role")), set())
+                    role = normalize_role((self.auth_access or {}).get("role"))
+                    manager = "manage_staff" in ROLE_PERMISSIONS.get(role, set())
+                    can_freeze = role in {"Owner", "Admin"}
                     actor = self.actor_email()
                     matching = next((r for r in staff if str(r["email"] or "").lower() == actor.lower() and r["active"]), None)
                     actor_id = matching["id"] if matching else None
-                    if not manager and actor_id is None:
-                        self.send_json({"ok": False, "error": "A linked staff account is required"}, 403)
-                        return
                 if not PG_MODE:
                     conn.execute("BEGIN IMMEDIATE")
                 store = Scheduler(conn, f"{org or 'local'}:{branch}", staff, actor, staff_id=actor_id,
-                                  manager=manager, pg=PG_MODE, leave=[{k: str(r[k]) for k in ('staff_id','start_date','end_date')} for r in leave],
+                                  manager=manager, can_freeze=can_freeze, pg=PG_MODE, leave=[{k: str(r[k]) for k in ('staff_id','start_date','end_date')} for r in leave],
                                   legacy_loader=lambda week: scheduler_legacy_draft(conn, week))
                 qs = parse_qs(parsed.query)
                 if not write and parsed.path == "/api/scheduling":
                     week = qs.get("week_start", [None])[0]
                     result = store.snapshot(week)
                     result["uat"] = os.environ.get("SMP_SCHEDULING_UAT") == "1"
+                elif not write and parsed.path == "/api/scheduling/availability/month":
+                    result = store.availability_month(qs.get("month", [None])[0])
                 elif not write and parsed.path == "/api/scheduling/month":
                     month_val = qs.get("month", [None])[0]
                     result = store.month_snapshot(month_val)
@@ -5470,6 +5474,8 @@ class Handler(SimpleHTTPRequestHandler):
                                "/api/scheduling/copy-month-preview": lambda data: store.copy_month(data, preview=True),
                                "/api/scheduling/copy-month": store.copy_month,
                                "/api/scheduling/availability": store.availability,
+                               "/api/scheduling/availability/days": store.save_availability_days,
+                               "/api/scheduling/availability/freeze": store.freeze_availability,
                                "/api/scheduling/swaps": store.request_swap, "/api/scheduling/swaps/decide": store.decide_swap,
                                "/api/scheduling/inbox": store.inbox_action}
                     action = actions.get(parsed.path)

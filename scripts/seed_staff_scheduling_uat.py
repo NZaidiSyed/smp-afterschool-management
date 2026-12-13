@@ -13,7 +13,8 @@ def main():
     with app.db() as conn:
         ensure_schema(conn)
         branch=app.current_branch_id(conn)
-        accounts=[('Scheduling UAT Manager','manager@schedule.uat','office_manager'),
+        accounts=[('Scheduling UAT Admin','admin@schedule.uat','administrator'),
+                  ('Scheduling UAT Manager','manager@schedule.uat','office_manager'),
                   ('Scheduling UAT Alex','alex@schedule.uat','staff'),('Scheduling UAT Jamie','jamie@schedule.uat','staff'),('Scheduling UAT Taylor','taylor@schedule.uat','staff')]
         for name,email,role in accounts:
             if not conn.execute('SELECT id FROM staff_members WHERE email=?',(email,)).fetchone():
@@ -34,7 +35,7 @@ def main():
             store.publish({'week_start':week,'revision':1})
         conn.commit()
     print('Prepared synthetic manager, Alex, Jamie and Taylor. Existing UAT edits are preserved.')
-    print('Test accounts: manager@schedule.uat / alex@schedule.uat / jamie@schedule.uat / taylor@schedule.uat')
+    print('Test accounts: admin@schedule.uat / manager@schedule.uat / alex@schedule.uat / jamie@schedule.uat / taylor@schedule.uat')
     print('Test-only password: UatSchedule2026!')
 
 

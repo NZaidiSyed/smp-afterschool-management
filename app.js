@@ -423,7 +423,7 @@ async function load() {
   
   const role = String(currentUserRole() || "").toLowerCase();
   if (role === "staff" && !new URLSearchParams(window.location.search).has("attendance")) {
-    window.location.href = "/staffbase.html";
+    window.location.href = "/staffbase.html?centre=1";
     return;
   }
   if (new URLSearchParams(window.location.search).has("attendance")) {

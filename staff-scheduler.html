@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SMP · Schedule Builder</title><link rel="stylesheet" href="staff-scheduler.css?v=20261205-excel-upload"></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SMP · Schedule Builder</title><link rel="stylesheet" href="staff-scheduler.css?v=20261213-availability-calendar"></head>
 <body><main class="shell"><header class="app-header"><div><span id="workspaceLabel" class="eyebrow">STAFF ADMINISTRATION</span><h1 id="scheduleTitle">Schedule Builder</h1><p id="scheduleIntro">Plan and publish the weekly and monthly schedule.</p></div><div><span id="actor"></span><button id="refreshData" class="secondary">Refresh</button><button id="loginOpen" class="secondary">Switch account</button></div></header>
 <div id="uatNote" class="uat-note" hidden>Separate UAT workspace · schedules here do not overwrite production.</div>
 <nav class="tabs" aria-label="Schedule Builder sections"><button data-tab="schedule" class="active">Schedule</button><button data-tab="availability">Availability</button><button data-tab="swaps">Shift swaps <span id="swapCount"></span></button><button data-tab="inbox">Notifications <span id="unreadCount"></span></button></nav>
@@ -42,11 +42,73 @@
   </div>
 </section>
 
-<section id="availability" class="section"><div class="section-heading"><div><h2>Recurring availability</h2><p>Provide the hours you can work. Unknown availability produces a warning; unavailable hours and approved leave block publication.</p></div></div><form id="availabilityForm"><div class="form-row"><label>Staff member<select id="availabilityStaff"></select></label><label>Effective from<input id="availabilityDate" type="date" required></label></div><div class="grid-container"><table id="availabilityGrid"></table></div><div style="margin-top:14px"><button type="submit" class="primary">Save availability</button></div></form></section>
+<section id="availability" class="section">
+  <div class="section-heading">
+    <div><h2>Team availability</h2><p>Select dates to enter the same hours for one or more days.</p></div>
+    <label>Staff member<select id="availabilityStaff"></select></label>
+  </div>
+  <div class="toolbar availability-toolbar">
+    <div class="week-navigation">
+      <button id="availabilityPrev" class="secondary" aria-label="Previous availability month">←</button>
+      <label>Availability month<input id="availabilityMonth" type="month"></label>
+      <button id="availabilityNext" class="secondary" aria-label="Next availability month">→</button>
+      <button id="availabilityToday" class="secondary">This month</button>
+    </div>
+    <button id="availabilityFreeze" class="secondary" hidden>Freeze month</button>
+  </div>
+  <div class="section-heading">
+    <h3 id="availabilityMonthTitle"></h3>
+    <p id="availabilityLockState" role="status"></p>
+  </div>
+  <div id="availabilityCalendar" class="availability-calendar"></div>
+  <div id="availabilitySelectionActions" class="availability-selection" hidden>
+    <span id="availabilitySelectedCount" aria-live="polite"></span>
+    <button id="availabilityClear" type="button" class="secondary">Clear selection</button>
+    <button id="availabilityEditDays" type="button" class="primary">Set availability</button>
+  </div>
+  <details id="recurringAvailability" class="availability-recurring">
+  <summary>Recurring weekly availability</summary>
+  <p>Use Effective to for a temporary pattern. Add another week to save several different patterns together.</p>
+  <form id="availabilityForm">
+    <div class="form-row">
+      <label>Effective from<input id="availabilityDate" type="date" required></label>
+      <label>Effective to <span class="muted">(optional)</span><input id="availabilityEnd" type="date"></label>
+    </div>
+    <p id="availabilityStatus" class="muted" role="status"></p>
+    <div class="grid-container"><table id="availabilityGrid"></table></div>
+    <ul id="availabilityQueue" hidden></ul>
+    <div id="availabilityActions" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px">
+      <button id="availabilityAddWeek" type="button" class="secondary">Add another week</button>
+      <button id="availabilitySave" type="submit" class="primary">Save availability</button>
+    </div>
+  </form>
+  </details>
+</section>
 <section id="swaps" class="section"><div class="section-heading"><div><h2>Shift covers &amp; exchanges</h2><p>Colleague acceptance comes first. A manager then checks conflicts and approves the change.</p></div><button id="swapOpen" class="primary">Request a shift change</button></div><div id="swapList"></div></section>
 <section id="inbox" class="section"><div class="section-heading"><div><h2>Your notifications</h2><p>In-app messages only. Use Export .ics or Copy summary on the Schedule tab to share externally.</p></div><button id="inboxRefresh" class="secondary">Refresh inbox</button></div><div id="inboxList"></div></section>
 </main>
 
+<dialog id="availabilityDayDialog">
+  <form id="availabilityDayForm">
+    <h2>Set availability</h2>
+    <p id="availabilityDaySummary"></p>
+    <label>Status
+      <select id="availabilityDayState">
+        <option value="available">Available</option>
+        <option value="unavailable">Unavailable</option>
+        <option value="recurring">Use recurring hours</option>
+      </select>
+    </label>
+    <div class="form-row" id="availabilityDayTimes">
+      <label>From<input id="availabilityDayStart" type="time" required value="15:00"></label>
+      <label>Until<input id="availabilityDayEnd" type="time" required value="20:00"></label>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" data-close="availabilityDayDialog" class="secondary">Cancel</button>
+      <button type="submit" class="primary">Save selected dates</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="shiftDialog"><form id="shiftForm"><h2 id="shiftTitle">Add shift</h2><input name="id" type="hidden"><div class="form-row"><label>Staff member<select name="staff_id" required></select></label><label>Date<input name="day" type="date" required></label></div><div class="form-row"><label>Start<input name="start" type="time" value="15:00" required></label><label>End<input name="end" type="time" value="20:00" required></label><label>Unpaid break (minutes)<input name="break_minutes" type="number" min="0" value="0" required></label></div><div class="form-row"><label>Shift type<select name="kind"><option>Teaching</option><option>Reception</option><option>Planning</option><option>Supervision</option><option>Meeting</option><option>Opening</option><option>Closing</option></select></label><label>Room / location<input name="location" maxlength="120"></label></div><label>Notes<textarea name="notes" maxlength="1000"></textarea></label><div class="dialog-actions"><button id="deleteShift" type="button" class="danger">Remove shift</button><button type="button" data-close="shiftDialog" class="secondary">Cancel</button><button type="submit" class="primary">Apply to draft</button></div></form></dialog>
 <dialog id="copyDialog"><form id="copyForm"><h2>Copy schedule week</h2><p id="copyTarget"></p><label>Source week (Monday)<input id="copySource" type="date" required></label><div class="form-row"><label>Source version<select id="copyVersion"><option value="published">Published schedule</option><option value="draft">Manager draft</option></select></label><label>Target changes<select id="copyMode"><option value="merge">Merge — keep existing draft shifts</option><option value="replace">Replace target draft</option></select></label></div><p>The published target schedule stays visible until you publish the new draft. Copied shifts receive new IDs; acknowledgements are not copied.</p><div id="copyPreview" role="status"></div><div class="dialog-actions"><button type="button" data-close="copyDialog" class="secondary">Cancel</button><button type="submit">Preview copy</button><button id="copyConfirm" type="button" class="primary" disabled>Confirm copy to draft</button></div></form></dialog>
 <dialog id="publishDialog"><form id="publishForm"><h2>Review &amp; publish</h2><div id="publishReview"></div><label class="checkbox"><input id="acceptWarnings" type="checkbox">I reviewed the missing-availability warnings.</label><p>Staff receive in-app notifications for this revision. Publishing does not send email or SMS.</p><div class="dialog-actions"><button type="button" data-close="publishDialog" class="secondary">Cancel</button><button type="submit" class="primary">Publish schedule</button></div></form></dialog>
@@ -56,4 +118,4 @@
 <dialog id="shareSummaryDialog"><form method="dialog"><h2>Shareable schedule summary</h2><p>Copy and paste this formatted schedule into WhatsApp, email, or SMS.</p><textarea id="shareSummaryText" rows="12" readonly style="width:100%;font-family:ui-monospace,Consolas,monospace;font-size:12px"></textarea><div class="dialog-actions"><button type="button" data-close="shareSummaryDialog" class="secondary">Close</button><button type="button" id="shareSummaryCopy" class="primary">Copy to clipboard</button></div></form></dialog>
 <dialog id="swapDialog"><form id="swapForm"><h2>Request cover or exchange</h2><label>Your published shift<select id="swapSource" required></select></label><label>Colleague<select id="swapTarget" required></select></label><label>Exchange for a colleague's shift (optional)<select id="swapExchange"><option value="">Cover only — no shift in exchange</option></select></label><label>Reason<textarea id="swapReason" required maxlength="1000"></textarea></label><div class="dialog-actions"><button type="button" data-close="swapDialog" class="secondary">Cancel</button><button type="submit" class="primary">Send to colleague</button></div></form></dialog>
 <dialog id="loginDialog"><form id="loginForm"><h2>Staff account</h2><p>Use your staff portal account. Sign in with your existing staff account.</p><label>Email<input name="email" type="email" required autocomplete="username"></label><label>Password<input name="password" type="password" required autocomplete="current-password"></label><div class="dialog-actions"><button type="button" data-close="loginDialog" class="secondary">Cancel</button><button type="submit" class="primary">Sign in</button></div></form></dialog>
-<script src="staff-scheduler.js?v=20261205-excel-upload"></script></body></html>
+<script src="staff-scheduler.js?v=20261213-availability-calendar"></script></body></html>

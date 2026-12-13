@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -55,7 +56,7 @@ class MonthlySchedulingTests(unittest.TestCase):
             now=datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc),
         )
 
-    def test_month_snapshot_aggregates_weeks_and_isolates_staff(self):
+    def test_month_snapshot_shares_published_weeks_and_keeps_drafts_private(self):
         # 2026-12 has Mondays: 2026-11-30, 2026-12-07, 2026-12-14, 2026-12-21, 2026-12-28
         self.store.save({
             "week_start": "2026-11-30",
@@ -80,12 +81,11 @@ class MonthlySchedulingTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in mgr["shifts"]], ["dec1", "dec8"])
         self.assertEqual([s["id"] for s in mgr["published_shifts"]], ["dec1"])
 
-        # Staff 'a' sees only their published December shift (not Nov 30, not Jamie's draft)
+        # Both staff see the published December shift and the unpublished draft stays private.
         alex = self.as_user("a", manager=False).month_snapshot("2026-12")
         self.assertEqual([s["id"] for s in alex["shifts"]], ["dec1"])
-        # Staff 'b' sees 0 shifts because dec8 is still an unpublished draft
         jamie = self.as_user("b", manager=False).month_snapshot("2026-12")
-        self.assertEqual(jamie["shifts"], [])
+        self.assertEqual([s["id"] for s in jamie["shifts"]], ["dec1"])
 
     def test_publish_month_is_atomic_on_conflict_and_publishes_all_weeks(self):
         self.store.save({
@@ -240,6 +240,23 @@ class MonthlySchedulingHttpTests(unittest.TestCase):
             m_code, _, m_body = call("/api/scheduling/month?month=2026-12", staff_tok)
             self.assertEqual(m_code, 200)
             self.assertEqual(len(json.loads(m_body)["shifts"]), 1)
+
+            def authenticate_office_assistant(handler):
+                handler.auth_access = {"role": "Office Assistant", "email": "assistant@m.edu",
+                                       "display_name": "School Office"}
+                return True
+
+            with patch.object(app.Handler, "require_auth", authenticate_office_assistant), patch.object(app, "SUPABASE_REQUIRE_AUTH", True):
+                session_code, _, session = call("/api/staffbase/session?centre=1", "test-centre-token")
+                self.assertEqual(session_code, 200)
+                self.assertEqual(json.loads(session)["user"]["role"], "office_assistant")
+                week_code, _, week = call("/api/scheduling?week_start=2026-12-07", "test-centre-token")
+                self.assertEqual(week_code, 200, week)
+                self.assertEqual([shift["id"] for shift in json.loads(week)["shifts"]], ["m1"])
+                write_code, _, _ = call("/api/scheduling/availability", "test-centre-token", "POST", {
+                    "staff_id": self.alex_id, "effective_from": "2026-12-07", "revision": 0, "windows": {},
+                })
+                self.assertEqual(write_code, 403)
 
             # staffbase snapshot endpoint must succeed with published scheduler_weeks on SQLite
             snap_code, _, snap_body = call("/api/staffbase/data", staff_tok)

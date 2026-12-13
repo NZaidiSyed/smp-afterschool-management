@@ -1040,8 +1040,9 @@ function saveUsers() {
 
 async function checkAutoLogin() {
   if (!USE_API) return;
-  const centre = window.parent !== window && new URLSearchParams(location.search).has('auto_email');
-  const token = centre ? new URLSearchParams(location.search).get('access_token') : localStorage.getItem('sb_jwt');
+  const params = new URLSearchParams(location.search);
+  const centre = params.get('centre') === '1' || (window.parent !== window && params.has('auto_email'));
+  const token = centre ? params.get('access_token') : localStorage.getItem('sb_jwt');
   if (!centre && !token) return;
   try {
     const headers = token ? { Authorization: `Bearer ${token}` } : {};
@@ -1435,6 +1436,7 @@ function doLogout() {
   $('ln-sel').value = ''; onEmpSelect();
   $('ln-sel').focus();
   if (returnToCentre && window.parent !== window) window.parent.postMessage({ type: 'logout' }, location.origin);
+  else if (returnToCentre) history.replaceState(null, '', location.pathname);
 }
 
 window.addEventListener('storage', event => {
@@ -1529,7 +1531,7 @@ function buildSidebar() {
   const isStaffOnly = !isManager();
   const allItems = [
     { id:'dashboard',     icon:'ti-layout-dashboard', label:'Dashboard',                        staffOk: false },
-    { id:'schedule',      icon:'ti-calendar-week',    label: isManager() ? 'Schedule Builder' : 'My Schedule', staffOk: true },
+    { id:'schedule',      icon:'ti-calendar-week',    label: 'Schedule Builder', staffOk: true },
     { id:'checkin',       icon:'ti-device-mobile',    label: isManager() ? 'Time Clock & Kiosk' : 'Clock In / Out', staffOk: true, section: '— TIME TRACKING —' },
     { id:'attendance',    icon:'ti-clock-hour-4',     label:'My Attendance',                    staffOk: true, staffOnly: true },
     { id:'timesheets',    icon:'ti-report',           label:'Attendance & Timesheets',          staffOk: false, mgr: true },
@@ -1592,7 +1594,7 @@ function navigate(pg) {
   if (window.innerWidth <= 768) $('sidebar').classList.remove('open');
 
   const titles = {
-    dashboard: 'Dashboard', schedule: isManager() ? 'Schedule Builder' : 'My Schedule',
+    dashboard: 'Dashboard', schedule: 'Schedule Builder',
     checkin: isManager() ? 'Time Clock & Kiosk' : 'Clock In / Out',
     attendance: 'My Attendance',
     timesheets: 'Attendance, Timesheets & Payroll',
@@ -2026,7 +2028,7 @@ function pgSchedule() {
   if (currentScheduleView !== 'teachers' || !isManager()) {
     $('topbar-actions').innerHTML = isManager() ? '<button class="btn" onclick="setScheduleView(\'teachers\')">Teacher Daily Schedule</button>' : '';
     const staffSession = !centreSession && USE_API;
-    $('content-area').innerHTML = `<iframe title="${isManager() ? 'Schedule Builder' : 'My Schedule'}" src="staff-scheduler.html${staffSession ? '?staff_session=1' : ''}" style="width:100%;height:calc(100vh - 125px);border:0;border-radius:12px"></iframe>`;
+    $('content-area').innerHTML = `<iframe title="Schedule Builder" src="staff-scheduler.html${centreSession ? '?centre=1' : staffSession ? '?staff_session=1' : ''}" style="width:100%;height:calc(100vh - 125px);border:0;border-radius:12px"></iframe>`;
     return;
   }
   const viewSelector = `
@@ -3163,7 +3165,7 @@ async function exportTimesheetsCsv(includePay = false) {
 function pgSwapBoard() {
   $('topbar-actions').innerHTML='';
   const staffSession = !centreSession && USE_API;
-  $('content-area').innerHTML=`<iframe title="Shift swaps" src="staff-scheduler.html?${staffSession ? 'staff_session=1&' : ''}tab=swaps" style="width:100%;height:calc(100vh - 125px);border:0;border-radius:12px"></iframe>`;
+  $('content-area').innerHTML=`<iframe title="Shift swaps" src="staff-scheduler.html?${centreSession ? 'centre=1&' : staffSession ? 'staff_session=1&' : ''}tab=swaps" style="width:100%;height:calc(100vh - 125px);border:0;border-radius:12px"></iframe>`;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
