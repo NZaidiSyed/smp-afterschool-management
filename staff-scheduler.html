@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SMP · Schedule Builder</title><link rel="stylesheet" href="staff-scheduler.css?v=20261213-availability-calendar"></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SMP · Schedule Builder</title><link rel="stylesheet" href="staff-scheduler.css?v=20261213-school-messages"></head>
 <body><main class="shell"><header class="app-header"><div><span id="workspaceLabel" class="eyebrow">STAFF ADMINISTRATION</span><h1 id="scheduleTitle">Schedule Builder</h1><p id="scheduleIntro">Plan and publish the weekly and monthly schedule.</p></div><div><span id="actor"></span><button id="refreshData" class="secondary">Refresh</button><button id="loginOpen" class="secondary">Switch account</button></div></header>
 <div id="uatNote" class="uat-note" hidden>Separate UAT workspace · schedules here do not overwrite production.</div>
 <nav class="tabs" aria-label="Schedule Builder sections"><button data-tab="schedule" class="active">Schedule</button><button data-tab="availability">Availability</button><button data-tab="swaps">Shift swaps <span id="swapCount"></span></button><button data-tab="inbox">Notifications <span id="unreadCount"></span></button></nav>
@@ -85,9 +85,40 @@
   </details>
 </section>
 <section id="swaps" class="section"><div class="section-heading"><div><h2>Shift covers &amp; exchanges</h2><p>Colleague acceptance comes first. A manager then checks conflicts and approves the change.</p></div><button id="swapOpen" class="primary">Request a shift change</button></div><div id="swapList"></div></section>
-<section id="inbox" class="section"><div class="section-heading"><div><h2>Your notifications</h2><p>In-app messages only. Use Export .ics or Copy summary on the Schedule tab to share externally.</p></div><button id="inboxRefresh" class="secondary">Refresh inbox</button></div><div id="inboxList"></div></section>
+<section id="inbox" class="section">
+  <div class="section-heading">
+    <h2>Notifications</h2>
+    <div class="inline-actions">
+      <button id="inboxRefresh" class="secondary">Refresh inbox</button>
+      <button id="messageCompose" class="primary">New message</button>
+    </div>
+  </div>
+  <div id="inboxList"></div>
+  <section id="messageTracking" hidden>
+    <h3>Read confirmations</h3>
+    <div id="messageReceipts"></div>
+    <div class="inline-actions" id="messagePaging" hidden>
+      <button id="messagePrevious" class="secondary">Previous</button>
+      <span id="messagePage" aria-live="polite"></span>
+      <button id="messageNext" class="secondary">Next</button>
+    </div>
+  </section>
+</section>
 </main>
 
+<dialog id="messageDialog">
+  <form id="messageForm">
+    <h2>New school message</h2>
+    <label>Add recipient<select id="messageRecipient"></select></label>
+    <ul id="messageRecipients" class="message-recipients" aria-live="polite"></ul>
+    <label>Subject<input id="messageSubject" maxlength="120" required></label>
+    <label>Message<textarea id="messageBody" rows="5" maxlength="4000" required></textarea></label>
+    <div class="dialog-actions">
+      <button type="button" data-close="messageDialog" class="secondary">Cancel</button>
+      <button id="messageSend" type="submit" class="primary" disabled>Send message</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="availabilityDayDialog">
   <form id="availabilityDayForm">
     <h2>Set availability</h2>
@@ -118,4 +149,4 @@
 <dialog id="shareSummaryDialog"><form method="dialog"><h2>Shareable schedule summary</h2><p>Copy and paste this formatted schedule into WhatsApp, email, or SMS.</p><textarea id="shareSummaryText" rows="12" readonly style="width:100%;font-family:ui-monospace,Consolas,monospace;font-size:12px"></textarea><div class="dialog-actions"><button type="button" data-close="shareSummaryDialog" class="secondary">Close</button><button type="button" id="shareSummaryCopy" class="primary">Copy to clipboard</button></div></form></dialog>
 <dialog id="swapDialog"><form id="swapForm"><h2>Request cover or exchange</h2><label>Your published shift<select id="swapSource" required></select></label><label>Colleague<select id="swapTarget" required></select></label><label>Exchange for a colleague's shift (optional)<select id="swapExchange"><option value="">Cover only — no shift in exchange</option></select></label><label>Reason<textarea id="swapReason" required maxlength="1000"></textarea></label><div class="dialog-actions"><button type="button" data-close="swapDialog" class="secondary">Cancel</button><button type="submit" class="primary">Send to colleague</button></div></form></dialog>
 <dialog id="loginDialog"><form id="loginForm"><h2>Staff account</h2><p>Use your staff portal account. Sign in with your existing staff account.</p><label>Email<input name="email" type="email" required autocomplete="username"></label><label>Password<input name="password" type="password" required autocomplete="current-password"></label><div class="dialog-actions"><button type="button" data-close="loginDialog" class="secondary">Cancel</button><button type="submit" class="primary">Sign in</button></div></form></dialog>
-<script src="staff-scheduler.js?v=20261213-availability-calendar"></script></body></html>
+<script src="staff-scheduler.js?v=20261213-school-messages"></script></body></html>

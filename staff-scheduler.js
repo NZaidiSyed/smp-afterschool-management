@@ -10,6 +10,8 @@
 
   let week=currentMonday(),month=currentMonthStr(),viewMode='week',data=null,monthData=null,rows=[],dirty=false,availabilityDirty=false,busy=false,copyPayload=null,copyMonthPayload=null,importState=null,tab='schedule',availabilitySelection=null,pendingAvailability=[];
   let availabilityMonth=currentMonthStr(), availabilityCalendar=null;
+  let messageData=null, messageRequest=null, messagePage=0, loadVersion=0;
+  const messageSelection=new Set();
   const selectedAvailabilityDays=new Set();
   $('availabilityMonth').value=availabilityMonth;
   $('weekStart').value=week;$('monthPick').value=month;$('availabilityDate').value=today;
@@ -52,12 +54,17 @@
     $('swapOpen').disabled=!data.actor.staff_id||busy;
     $('exportIcsBtn').disabled=(!data.actor.staff_id&&!data.actor.manager)||busy;
     $('availabilityAddWeek').disabled=pendingAvailability.length>=51||busy;
+    $('messageSend').disabled=!messageSelection.size||busy;
+    $('messagePrevious').disabled=!messagePage||busy;
+    $('messageNext').disabled=!messageData?.more_receipts||busy;
   }
   async function load(){
+    loadVersion++;
     data=await api('?week_start='+encodeURIComponent(week));rows=structuredClone(data.shifts);dirty=false;availabilityDirty=false;pendingAvailability=[];
     if(viewMode==='month'){monthData=await api('/month?month='+encodeURIComponent(month));}
     selectedAvailabilityDays.clear();
     if(tab==='availability')await fetchAvailabilityMonth();
+    if(tab==='inbox')messageData=await api('/messages?page='+messagePage);
     render();
   }
   async function loadMonthOnly(){
@@ -282,9 +289,54 @@
       return `<article class="request-card"><header><strong>${safe(staffName(r.owner_id))} → ${safe(staffName(r.target_id))}</strong><span class="badge warning">${safe(r.status.replaceAll('_',' '))}</span></header><p>${safe(summary(source))}${target?'<br>Exchange: '+safe(summary(target)):'<br>Cover request — no return shift'}</p><p>${safe(r.reason)}</p>${r.decision_reason?'<p>Decision: '+safe(r.decision_reason)+'</p>':''}<div class="inline-actions">${buttons}</div></article>`;
     }).join(''):'<p class="empty">No shift requests yet.</p>';
   }
+  function formatNotificationTime(value) {
+    return new Date(value).toLocaleString();
+  }
+
   function renderInbox(){
     $('unreadCount').textContent=data.inbox.filter(n=>!n.read_at).length||'';
-    $('inboxList').innerHTML=data.inbox.length?data.inbox.map(n=>`<article class="notification ${n.read_at?'':'unread'}"><header><strong>${safe(n.title)}</strong><span class="muted">${safe(new Date(n.created_at).toLocaleString())}</span></header><p>${safe(n.body)}</p><span class="badge">${n.acknowledged_at?'Acknowledged':n.read_at?'Read':'Unread'}</span><div class="inline-actions">${!n.read_at?`<button data-notification="${safe(n.id)}" data-action="read" class="secondary">Mark read</button>`:''}${n.schedule_revision&&!n.acknowledged_at?`<button data-notification="${safe(n.id)}" data-action="acknowledge">Acknowledge revision ${n.schedule_revision}</button>`:''}</div></article>`).join(''):'<p class="empty">Your inbox is empty. Publication and swap updates appear here.</p>';
+    $('inboxList').innerHTML=data.inbox.length?data.inbox.map(n=>{
+      const isMessage=Boolean(n.sender_name);
+      const status=n.acknowledged_at?'Acknowledged':n.read_at?(isMessage?'Read confirmed':'Read'):'Unread';
+      return `<article class="notification ${n.read_at?'':'unread'}">
+        <header><strong>${safe(n.title)}</strong><span class="muted">${safe(formatNotificationTime(n.created_at))}</span></header>
+        ${isMessage?`<div class="muted">From ${safe(n.sender_name)}</div>`:''}
+        <p class="message-body">${safe(n.body)}</p><span class="badge">${status}</span>
+        <div class="inline-actions">
+          ${!n.read_at?`<button data-notification="${safe(n.id)}" data-action="read" class="secondary">${isMessage?'Confirm read':'Mark read'}</button>`:''}
+          ${n.schedule_revision&&!n.acknowledged_at?`<button data-notification="${safe(n.id)}" data-action="acknowledge">Acknowledge revision ${n.schedule_revision}</button>`:''}
+        </div>
+      </article>`;
+    }).join(''):'<p class="empty">Your inbox is empty.</p>';
+
+    $('messageTracking').hidden=!data.actor.manager;
+    $('messagePaging').hidden=!messagePage&&!messageData?.more_receipts;
+    $('messagePage').textContent=`Page ${messagePage+1}`;
+    if(!data.actor.manager||!messageData){
+      $('messageReceipts').replaceChildren();
+      return;
+    }
+    const expanded=new Set([...$('messageReceipts').querySelectorAll('details[open]')].map(item=>item.dataset.message));
+    $('messageReceipts').innerHTML=messageData.receipts.map(message=>{
+      const confirmed=message.recipients.filter(recipient=>recipient.read_at).length;
+      return `<details data-message="${safe(message.id)}" ${expanded.has(message.id)?'open':''}>
+        <summary><strong>${safe(message.title)}</strong> · ${confirmed} of ${message.recipients.length} confirmed</summary>
+        <div class="muted">${safe(message.sender_name)} · ${safe(formatNotificationTime(message.created_at))}</div>
+        <ul class="message-status-list">${message.recipients.map(recipient=>`<li>${safe(recipient.name)} · ${recipient.read_at?'Confirmed '+safe(formatNotificationTime(recipient.read_at)):'Pending'}</li>`).join('')}</ul>
+      </details>`;
+    }).join('')||'<p class="empty">No school messages sent yet.</p>';
+  }
+
+  function renderMessageRecipients() {
+    const names=new Map(messageData.recipients.map(person=>[person.id,person.name]));
+    $('messageRecipient').innerHTML='<option value="">Choose a colleague</option>'
+      +'<option value="all">All</option>'+messageData.recipients
+        .map(person=>`<option value="${safe(person.id)}">${safe(person.name)}</option>`).join('');
+    $('messageRecipients').innerHTML=[...messageSelection].map(id=>{
+      const label=id==='all'? `All · ${names.size} colleagues in this branch`:names.get(id);
+      return `<li>${safe(label)} <button type="button" class="secondary" data-remove-recipient="${safe(id)}" aria-label="Remove ${safe(label)}">Remove</button></li>`;
+    }).join('');
+    setControls();
   }
   function buildShareSummary(){
     if(viewMode==='month'&&monthData){
@@ -569,18 +621,75 @@
   $('swapOpen').onclick=()=>{const mine=data.team_shifts.filter(s=>s.staff_id===data.actor.staff_id);if(!mine.length){setMessage('You have no published shifts in the selected week.',true);return;}$('swapForm').reset();$('swapSource').innerHTML=mine.map(s=>`<option value="${safe(s.id)}">${safe(summary(s))}</option>`).join('');$('swapTarget').innerHTML=data.staff.filter(s=>s.id!==data.actor.staff_id).map(s=>`<option value="${safe(s.id)}">${safe(s.name)}</option>`).join('');fillExchange();$('swapDialog').showModal();};$('swapTarget').onchange=fillExchange;
   $('swapForm').onsubmit=event=>{event.preventDefault();operation(async()=>{await api('/swaps',{week_start:week,source_id:$('swapSource').value,target_staff_id:$('swapTarget').value,target_shift_id:$('swapExchange').value,reason:$('swapReason').value});await load();setMessage('Request sent to the colleague’s in-app inbox. Manager approval is still required.');},'swapDialog');};
   $('swapList').onclick=event=>{const button=event.target.closest('[data-swap-action]');if(!button)return;const request=data.swaps.find(r=>r.id===button.dataset.id),action=button.dataset.swapAction;const reason=['approve','reject'].includes(action)?prompt('Decision reason (required). Approval rechecks overlaps, leave and availability:'):'';if(reason===null)return;operation(async()=>{await api('/swaps/decide',{id:request.id,revision:request.revision,action,reason});await load();setMessage('Request updated; affected staff have in-app updates.');});};
+  function changeMessagePage(page) {
+    operation(async()=>{
+      messageData=await api('/messages?page='+page);
+      messagePage=page;
+      renderInbox();
+    });
+  }
+  $('messagePrevious').onclick=()=>changeMessagePage(messagePage-1);
+  $('messageNext').onclick=()=>changeMessagePage(messagePage+1);
+  $('messageCompose').onclick=()=>operation(async()=>{
+    messageData=await api('/messages?page='+messagePage);
+    if(!messageData.recipients.length)throw Error('No active recipients are available in this branch.');
+    $('messageForm').reset();
+    $('messageDialog').querySelector('.dialog-error')?.remove();
+    messageSelection.clear();
+    messageRequest=null;
+    renderMessageRecipients();
+    $('messageDialog').showModal();
+  });
+  $('messageRecipient').onchange=event=>{
+    const recipient=event.target.value;
+    if(!recipient)return;
+    if(recipient==='all')messageSelection.clear();
+    else messageSelection.delete('all');
+    messageSelection.add(recipient);
+    renderMessageRecipients();
+  };
+  $('messageRecipients').onclick=event=>{
+    const button=event.target.closest('[data-remove-recipient]');
+    if(!button)return;
+    messageSelection.delete(button.dataset.removeRecipient);
+    renderMessageRecipients();
+    $('messageRecipient').focus();
+  };
+  $('messageForm').onsubmit=event=>{
+    event.preventDefault();
+    if(!messageSelection.size)return;
+    operation(async()=>{
+      const payload={
+        recipients:messageSelection.has('all')?'all':[...messageSelection],
+        title:$('messageSubject').value,
+        body:$('messageBody').value
+      };
+      const draft=JSON.stringify(payload);
+      if(messageRequest?.draft!==draft)messageRequest={draft,id:crypto.randomUUID()};
+      const result=await api('/messages',{...payload,request_id:messageRequest.id});
+      await load();
+      setMessage(`Message sent to ${result.sent} ${result.sent===1?'colleague':'colleagues'}.`);
+    },'messageDialog');
+  };
   $('inboxList').onclick=event=>{const button=event.target.closest('[data-notification]');if(!button)return;operation(async()=>{await api('/inbox',{id:button.dataset.notification,action:button.dataset.action});await load();setMessage('Notification updated.');});};$('inboxRefresh').onclick=()=>operation(load);
-  $('loginOpen').onclick=()=>$('loginDialog').showModal();$('loginForm').onsubmit=async event=>{event.preventDefault();await operation(async()=>{if(dirty&&!confirm('Discard unsaved edits and switch account?'))return;const response=await fetch('/api/staffbase/auth/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(event.target)))});const result=await response.json();if(!response.ok||!result.token)throw Error(result.error||'Sign-in failed');localStorage.setItem('sb_jwt',result.token);switchedAccount=true;$('availabilityStaff').value='';await load();setMessage('Signed in to the staff scheduling workspace.');},'loginDialog');};
+  $('loginOpen').onclick=()=>$('loginDialog').showModal();$('loginForm').onsubmit=async event=>{event.preventDefault();await operation(async()=>{if(dirty&&!confirm('Discard unsaved edits and switch account?'))return;const response=await fetch('/api/staffbase/auth/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(event.target)))});const result=await response.json();if(!response.ok||!result.token)throw Error(result.error||'Sign-in failed');localStorage.setItem('sb_jwt',result.token);switchedAccount=true;messagePage=0;messageData=null;$('availabilityStaff').value='';await load();setMessage('Signed in to the staff scheduling workspace.');},'loginDialog');};
   window.addEventListener('beforeunload',event=>{if(dirty||availabilityDirty){event.preventDefault();event.returnValue='';}});
   setInterval(async()=>{
     if(busy||document.hidden||!data)return;
     try {
+      const version=loadVersion, token=sessionToken();
       const fresh=await api('?week_start='+encodeURIComponent(week));
-      if(busy)return;
+      if(busy||version!==loadVersion||token!==sessionToken())return;
       if(!dirty&&!availabilityDirty&&!document.querySelector('dialog[open]')&&!document.activeElement?.closest('#availabilityForm')) {
         data=fresh;rows=structuredClone(data.shifts);
         if(viewMode==='month'){monthData=await api('/month?month='+encodeURIComponent(month));}
         if(tab==='availability')await fetchAvailabilityMonth();
+        if(tab==='inbox'){
+          const page=messagePage;
+          const refreshed=await api('/messages?page='+page);
+          if(busy||version!==loadVersion||token!==sessionToken()||page!==messagePage)return;
+          messageData=refreshed;
+        }
         if(availabilityCalendar?.frozen)selectedAvailabilityDays.clear();
         render();
       } else {

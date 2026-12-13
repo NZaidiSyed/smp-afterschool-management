@@ -101,3 +101,12 @@
   .calendar-day .calendar-hours{font-size:.64rem;padding:1px}
   .availability-toolbar{gap:8px}
 }
+
+.message-recipients{display:flex;flex-wrap:wrap;gap:6px;list-style:none;padding:0;margin:6px 0}
+.message-recipients li{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:7px;padding:4px 7px}
+.message-recipients button{padding:3px 6px}
+.message-body{white-space:pre-wrap;overflow-wrap:anywhere}
+#messageTracking{margin-top:22px}
+#messageReceipts details{margin:8px 0}
+#messageReceipts summary{overflow-wrap:anywhere}
+.message-status-list{padding-left:20px;overflow-wrap:anywhere}

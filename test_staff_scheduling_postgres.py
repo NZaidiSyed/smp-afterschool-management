@@ -31,7 +31,7 @@ class PostgresSchedulingTests(_Base):
 
     def test_new_tables_are_server_only(self):
         rows=self.conn.execute("SELECT relrowsecurity FROM pg_class WHERE relnamespace=(SELECT oid FROM pg_namespace WHERE nspname=current_schema()) AND relkind='r'").fetchall()
-        self.assertEqual(len(rows),8);self.assertTrue(all(r['relrowsecurity'] for r in rows))
+        self.assertEqual(len(rows),9);self.assertTrue(all(r['relrowsecurity'] for r in rows))
 
     def test_concurrent_editors_cannot_overwrite_each_other(self):
         import psycopg

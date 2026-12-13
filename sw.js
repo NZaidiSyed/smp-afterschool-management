@@ -1,4 +1,4 @@
-const CACHE_NAME = "kumon-tracking-cache-v21-availability-calendar";
+const CACHE_NAME = "kumon-tracking-cache-v22-school-messages";
 const ASSETS = [
   "/",
   "/index.html",
