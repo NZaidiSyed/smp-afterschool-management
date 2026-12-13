@@ -8,23 +8,26 @@
   const offsetMonth=(ym,delta)=>{const [y,m]=ym.split('-').map(Number);const d=new Date(y,m-1+delta,1);return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;};
   const mondayOfDay=dayStr=>{const d=date(dayStr);d.setDate(d.getDate()-(d.getDay()+6)%7);return iso(d);};
 
-  let week=currentMonday(),month=currentMonthStr(),viewMode='week',data=null,monthData=null,rows=[],dirty=false,availabilityDirty=false,busy=false,copyPayload=null,copyMonthPayload=null,importState=null,tab='schedule',availabilitySelection=null;
+  let week=currentMonday(),month=currentMonthStr(),viewMode='week',data=null,monthData=null,rows=[],dirty=false,availabilityDirty=false,busy=false,copyPayload=null,copyMonthPayload=null,importState=null,tab='schedule',availabilitySelection=null,pendingAvailability=[];
   $('weekStart').value=week;$('monthPick').value=month;$('availabilityDate').value=today;
   const staffName=id=>(data||monthData)?.staff.find(s=>s.id===id)?.name||'Archived staff';
   const summary=s=>`${s.day} · ${s.start}–${s.end} · ${s.kind}`;
   const setMessage=(text,error=false)=>{$('message').textContent=text;$('message').className=error?'error':'success';};
   let switchedAccount=false;
-  const staffSessionRequired=new URLSearchParams(location.search).get('staff_session')==='1';
+  const sessionParams=new URLSearchParams(location.search);
+  const staffSessionRequired=sessionParams.get('staff_session')==='1';
+  const centreSessionRequired=sessionParams.get('centre')==='1';
   function sessionToken(){
     if(switchedAccount||staffSessionRequired)return localStorage.getItem('sb_jwt')||'';
     // Reuse the authenticated centre session when embedded in Staff Administration.
     try { const token=new URLSearchParams(parent.location.search).get('access_token');if(token)return token; } catch {}
+    if(centreSessionRequired)return '';
     const staffToken=localStorage.getItem('sb_jwt');if(staffToken)return staffToken;
     try {return JSON.parse(sessionStorage.getItem('smp_mock_session')||localStorage.getItem('smp_mock_session')||'null')?.access_token||'';}catch{return '';}
   }
   async function api(path,payload,raw=false){
     const headers={'Content-Type':'application/json'},token=sessionToken();if(token)headers.Authorization='Bearer '+token;
-    if(staffSessionRequired&&!token)throw Error('Your staff session has ended. Sign in with your PIN to open My Schedule.');
+    if(staffSessionRequired&&!token)throw Error('Your staff session has ended. Sign in with your PIN to open Schedule Builder.');
     const response=await fetch('/api/scheduling'+path,{method:payload?'POST':'GET',headers,body:payload?JSON.stringify(payload):undefined,signal:AbortSignal.timeout(20000)});
     if(raw){if(!response.ok){let msg='Request failed';try{const err=await response.json();msg=err.error||msg;}catch{}throw Error(msg);}return response;}
     const result=await response.json();if(!response.ok)throw Object.assign(new Error(result.error||'Request failed'),{status:response.status});return result;
@@ -44,9 +47,11 @@
     $('copyMonthConfirm').disabled=!copyMonthPayload||busy;
     $('importConfirm').disabled=!importState?.preview||busy;
     $('swapOpen').disabled=!data.actor.staff_id||busy;
+    $('exportIcsBtn').disabled=(!data.actor.staff_id&&!data.actor.manager)||busy;
+    $('availabilityAddWeek').disabled=pendingAvailability.length>=51||busy;
   }
   async function load(){
-    data=await api('?week_start='+encodeURIComponent(week));rows=structuredClone(data.shifts);dirty=false;availabilityDirty=false;
+    data=await api('?week_start='+encodeURIComponent(week));rows=structuredClone(data.shifts);dirty=false;availabilityDirty=false;pendingAvailability=[];
     if(viewMode==='month'){monthData=await api('/month?month='+encodeURIComponent(month));}
     render();
   }
@@ -59,8 +64,8 @@
     const activeData=data||monthData;
     $('uatNote').hidden=!activeData.uat;$('loginOpen').hidden=window.parent!==window;$('workspaceLabel').textContent='STAFF ADMINISTRATION'+(activeData.uat?' · LOCAL UAT':'');
     document.body.dataset.schedulerRole=activeData.actor.manager?'manager':'staff';
-    $('scheduleTitle').textContent = activeData.actor.manager ? 'Schedule Builder' : 'My Schedule';
-    $('scheduleIntro').textContent = activeData.actor.manager ? 'Plan and publish weekly or monthly team schedules.' : 'View your weekly/monthly shifts, update availability, and manage shift swaps.';
+    $('scheduleTitle').textContent = 'Schedule Builder';
+    $('scheduleIntro').textContent = activeData.actor.manager ? 'Plan and publish weekly or monthly team schedules.' : 'View the published team schedule, check availability, and manage shift swaps.';
     $('scheduleEditHint').hidden = !activeData.actor.manager;
     $('monthEditHint').hidden = !activeData.actor.manager;
     $('actor').textContent = (activeData.staff.find(person=>person.id===activeData.actor.staff_id)?.name || activeData.actor.name)+' · '+(activeData.actor.manager?'Manager':'Staff');
@@ -78,15 +83,16 @@
       $('receipts').innerHTML=data.receipts.length?'<ul>'+data.receipts.map(r=>`<li>${safe(staffName(r.staff_id))}: ${r.acknowledged_at?'Acknowledged':r.read_at?'Read — acknowledgement pending':'Available in inbox — unread'}</li>`).join('')+'</ul>':'<p class="muted">No publication notifications for this week.</p>';
       $('audit').innerHTML='<ul>'+data.audit.map(a=>`<li>${safe(a.created_at)} · ${safe(a.actor)} · ${safe(a.action.replaceAll('_',' '))}</li>`).join('')+'</ul>';
       const selected=$('availabilityStaff').value;
-      $('availabilityStaff').innerHTML=(data.actor.manager?data.staff:data.staff.filter(s=>s.id===data.actor.staff_id)).map(s=>`<option value="${safe(s.id)}">${safe(s.name)}</option>`).join('');
-      if(selected&&[...$('availabilityStaff').options].some(s=>s.value===selected))$('availabilityStaff').value=selected;
+      $('availabilityStaff').innerHTML=data.staff.map(s=>`<option value="${safe(s.id)}">${safe(s.name)}</option>`).join('');
+      const preferred=selected||data.actor.staff_id;
+      if(data.staff.some(person=>person.id===preferred))$('availabilityStaff').value=preferred;
       renderAvailability();renderSwaps();renderInbox();
     }
     if(viewMode==='month'&&monthData){renderMonth();}
     setControls();
   }
   function renderGrid(){
-    const accessible=data.actor.manager?data.staff:data.staff.filter(s=>s.id===data.actor.staff_id);
+    const accessible=data.staff;
     const hoursFor=id=>rows.filter(s=>s.staff_id===id).reduce((sum,s)=>sum+(time(s.end)-time(s.start)-s.break_minutes)/60,0);
     const query=$('staffSearch').value.trim().toLocaleLowerCase(),filter=$('staffFilter').value,sort=$('staffSort').value;
     const staff=accessible.filter(p=>p.name.toLocaleLowerCase().includes(query)&&(filter==='all'||(filter==='scheduled'?rows.some(s=>s.staff_id===p.id):!rows.some(s=>s.staff_id===p.id)))).sort((a,b)=>sort==='hours'?hoursFor(b.id)-hoursFor(a.id)||a.name.localeCompare(b.name): (sort==='last'?a.name.trim().split(/\s+/).at(-1):a.name).localeCompare(sort==='last'?b.name.trim().split(/\s+/).at(-1):b.name));
@@ -97,7 +103,7 @@
       const mine=rows.filter(s=>s.staff_id===person.id),hours=mine.reduce((a,s)=>a+(time(s.end)-time(s.start)-s.break_minutes)/60,0);
       return `<tr><td><div class="staff-identity"><span class="avatar" aria-hidden="true">${safe(person.name.split(/\s+/).map(n=>n[0]).slice(0,2).join(''))}</span><div>${safe(person.name)}<p class="muted">${hours.toFixed(1)} paid hours</p></div></div></td>`+weekdays.map((_,i)=>{const day=offset(week,i);return '<td class="'+(day===today?'today-column':'')+'">'+mine.filter(s=>s.day===day).map(s=>`<button type="button" class="shift-card" data-edit="${safe(s.id)}"><strong>${safe(s.start)}–${safe(s.end)}</strong>${safe(s.kind)}<small>${safe(s.location)}${s.break_minutes?' · '+s.break_minutes+'m break':''}</small></button>`).join('')+(data.actor.manager?`<button type="button" class="add-shift" data-staff="${safe(person.id)}" data-day="${day}">+ Add shift</button>`:'')+'</td>';}).join('')+'</tr>';
     }).join('')+(!staff.length?'<tr><td colspan="8" class="empty">No team members match these filters. Reset filters to see the team.</td></tr>':'')+'</tbody>';
-    $('mobileMyShifts').innerHTML=rows.length?rows.map(s=>`<article class="request-card"><strong>${safe(s.day)} · ${safe(s.start)}–${safe(s.end)}</strong><p>${safe(s.kind)} · ${safe(s.location)}</p>${s.notes?`<small>${safe(s.notes)}</small>`:''}</article>`).join(''):'<p class="empty">No published shifts for you this week.</p>';
+    $('mobileMyShifts').innerHTML=rows.length?rows.map(s=>`<article class="request-card"><strong>${safe(s.day)} · ${safe(s.start)}–${safe(s.end)}</strong><p>${safe(staffName(s.staff_id))} · ${safe(s.kind)} · ${safe(s.location)}</p>${s.notes?`<small>${safe(s.notes)}</small>`:''}</article>`).join(''):'<p class="empty">No published team shifts this week.</p>';
   }
   function renderMonth(){
     if(!monthData)return;
@@ -114,7 +120,7 @@
 
     const byStaff=new Map();
     shifts.forEach(s=>{byStaff.set(s.staff_id,(byStaff.get(s.staff_id)||0)+(time(s.end)-time(s.start)-(s.break_minutes||0))/60);});
-    const visibleStaff=isMgr?monthData.staff.filter(st=>byStaff.has(st.id)):monthData.staff.filter(st=>st.id===monthData.actor.staff_id);
+    const visibleStaff=monthData.staff.filter(st=>byStaff.has(st.id));
     $('monthStaffHours').innerHTML=visibleStaff.map(st=>`<span class="hours-chip"><span>${safe(st.name)}</span><strong>${(byStaff.get(st.id)||0).toFixed(1)}h</strong></span>`).join('');
 
     const firstD=date(monthData.first_day),lastD=date(monthData.last_day);
@@ -135,7 +141,7 @@
           `<div class="month-day-head"><span class="month-day-num">${cursor.getDate()}</span>${inMonth&&isMgr?`<button type="button" class="month-add-btn" data-jump-week="${mondayOfDay(dIso)}">Edit week</button>`:''}</div>`+
           dayShifts.map(s=>{
             const isDraft=isMgr&&!pubIds.has(s.id);
-            const who=isMgr?staffName(s.staff_id).split(' ')[0]+' · ':'';
+            const who=staffName(s.staff_id)+' · ';
             return `<button type="button" class="month-shift-pill${isDraft?' draft':''}" data-jump-week="${mondayOfDay(dIso)}"><strong>${safe(who)}${safe(s.start)}–${safe(s.end)}</strong><span>${safe(s.kind)}${s.location?' · '+safe(s.location):''}</span></button>`;
           }).join('')+
           '</td>';
@@ -147,19 +153,53 @@
     $('monthGrid').innerHTML=rowsHtml;
 
     $('mobileMonthList').innerHTML=shifts.length
-      ? shifts.map(s=>`<article class="request-card"><strong>${safe(date(s.day).toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'}))} · ${safe(s.start)}–${safe(s.end)}</strong><p>${isMgr?safe(staffName(s.staff_id))+' · ':''}${safe(s.kind)}${s.location?' · '+safe(s.location):''}</p>${s.notes?`<small>${safe(s.notes)}</small>`:''}</article>`).join('')
+      ? shifts.map(s=>`<article class="request-card"><strong>${safe(date(s.day).toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'}))} · ${safe(s.start)}–${safe(s.end)}</strong><p>${safe(staffName(s.staff_id))} · ${safe(s.kind)}${s.location?' · '+safe(s.location):''}</p>${s.notes?`<small>${safe(s.notes)}</small>`:''}</article>`).join('')
       : `<p class="empty">No shifts ${isMgr?'drafted or published':'published'} for ${safe(monthData.month_label)}.</p>`;
   }
   function time(v){const [h,m]=v.split(':').map(Number);return h*60+m;}
-  function renderAvailability(){
+  function renderAvailability(copiedWindows) {
     const id=$('availabilityStaff').value,effective=$('availabilityDate').value;
+    const canEdit=Boolean(id&&(data.actor.manager||data.actor.staff_id===id));
     availabilitySelection={id,effective};
-    const profile=data.availability.filter(a=>a.staff_id===id&&a.effective_from<=effective).at(-1);
-    const windows=profile?JSON.parse(profile.windows_json):{};
+    const profile=data.availability.filter(a=>a.staff_id===id&&a.effective_from<=effective
+      &&(!a.effective_to||a.effective_to>=effective)).at(-1);
+    const exact=profile?.effective_from===effective;
+    const windows=(profile&&exact?JSON.parse(profile.windows_json):copiedWindows)
+      ?? (profile?JSON.parse(profile.windows_json):{});
+    $('availabilityEnd').min=effective;
+    $('availabilityEnd').value=(exact||!canEdit)?profile?.effective_to||'':'';
+    $('availabilityEnd').disabled=!canEdit;
+    $('availabilityActions').hidden=!canEdit;
+    $('availabilityStatus').textContent=profile
+      ? `Showing hours effective ${profile.effective_from}${profile.effective_to?' through '+profile.effective_to:''}.`
+      : 'No availability recorded for this date.';
+    const disabled=canEdit?'':'disabled';
     $('availabilityGrid').innerHTML='<thead><tr><th>Day</th><th>Availability</th><th>From</th><th>Until</th></tr></thead><tbody>'+weekdays.map((day,i)=>{
       const value=windows[i],state=value==null?'unknown':value.length?'available':'unavailable';
-      return `<tr data-weekday="${i}"><td>${day}</td><td><select aria-label="${day} availability"><option value="unknown" ${state==='unknown'?'selected':''}>Not provided</option><option value="available" ${state==='available'?'selected':''}>Available</option><option value="unavailable" ${state==='unavailable'?'selected':''}>Unavailable</option></select></td><td><input aria-label="${day} available from" type="time" data-start value="${safe(value?.[0]?.start||'15:00')}"></td><td><input aria-label="${day} available until" type="time" data-end value="${safe(value?.[0]?.end||'20:00')}"></td></tr>`;
+      return `<tr data-weekday="${i}"><td>${day}</td><td><select ${disabled} aria-label="${day} availability"><option value="unknown" ${state==='unknown'?'selected':''}>Not provided</option><option value="available" ${state==='available'?'selected':''}>Available</option><option value="unavailable" ${state==='unavailable'?'selected':''}>Unavailable</option></select></td><td><input ${disabled} aria-label="${day} available from" type="time" data-start value="${safe(value?.[0]?.start||'15:00')}"></td><td><input ${disabled} aria-label="${day} available until" type="time" data-end value="${safe(value?.[0]?.end||'20:00')}"></td></tr>`;
     }).join('')+'</tbody>';
+    renderAvailabilityQueue();
+  }
+
+  function renderAvailabilityQueue() {
+    const queue=$('availabilityQueue');
+    queue.hidden=!pendingAvailability.length;
+    queue.innerHTML=pendingAvailability.map((entry,index)=>`<li>${safe(entry.effective_from)} through ${safe(entry.effective_to)} · Pending save <button type="button" class="secondary" data-remove-availability="${index}" aria-label="Remove pending availability starting ${safe(entry.effective_from)}">Remove</button></li>`).join('');
+    $('availabilitySave').textContent=pendingAvailability.length?`Save ${pendingAvailability.length+1} availability ranges`:'Save availability';
+    setControls();
+  }
+
+  function availabilityEntry() {
+    const sid=$('availabilityStaff').value,effective=$('availabilityDate').value;
+    const old=data.availability.find(r=>r.staff_id===sid&&r.effective_from===effective);
+    const windows={};
+    $('availabilityGrid').querySelectorAll('[data-weekday]').forEach(row=>{
+      const state=row.querySelector('select').value;
+      windows[row.dataset.weekday]=state==='unknown'?null:state==='unavailable'?[]:[
+        {start:row.querySelector('[data-start]').value,end:row.querySelector('[data-end]').value}
+      ];
+    });
+    return {effective_from:effective,effective_to:$('availabilityEnd').value||null,revision:old?.revision||0,windows};
   }
   function renderSwaps(){
     $('swapCount').textContent=data.swaps.filter(s=>['awaiting_colleague','awaiting_manager'].includes(s.status)).length||'';
@@ -182,7 +222,7 @@
       if(!list.length){lines.push('No shifts scheduled for this month.');}
       else{
         list.forEach(s=>{
-          const who=monthData.actor.manager?`${staffName(s.staff_id)} · `:'';
+          const who=`${staffName(s.staff_id)} · `;
           lines.push(`• ${s.day} | ${s.start}–${s.end} | ${who}${s.kind}${s.location?' ('+s.location+')':''}`);
         });
       }
@@ -193,7 +233,7 @@
     if(!list.length){lines.push('No shifts scheduled for this week.');}
     else{
       list.forEach(s=>{
-        const who=data.actor.manager?`${staffName(s.staff_id)} · `:'';
+        const who=`${staffName(s.staff_id)} · `;
         lines.push(`• ${s.day} | ${s.start}–${s.end} | ${who}${s.kind}${s.location?' ('+s.location+')':''}`);
       });
     }
@@ -210,7 +250,7 @@
   $('monthStaffSearch').oninput=()=>renderMonth();
   $('monthGrid').onclick=event=>{
     const btn=event.target.closest('[data-jump-week]');
-    if(!btn||!(data||monthData)?.actor.manager)return;
+    if(!btn)return;
     viewMode='week';week=btn.dataset.jumpWeek;$('weekStart').value=week;operation(load);
   };
   $('copySummaryBtn').onclick=async()=>{
@@ -330,28 +370,60 @@
   $('publishMonthForm').onsubmit=event=>{event.preventDefault();operation(async()=>{const res=await api('/publish-month',{month,accept_warnings:$('acceptMonthWarnings').checked});await load();setMessage(`${res.message} ${res.notifications_created} notification(s) created.`);},'publishMonthDialog');};
 
   $('availabilityGrid').addEventListener('input',()=>availabilityDirty=true);
+  $('availabilityEnd').addEventListener('input',()=>availabilityDirty=true);
   $('refreshData').onclick=()=>{if((dirty||availabilityDirty)&&!confirm('Discard unsaved changes and refresh?'))return;operation(load);};
-  $('availabilityStaff').onchange=$('availabilityDate').onchange=()=>{
-    if(availabilityDirty&&!confirm('Discard the unsaved availability profile?')){
-      $('availabilityStaff').value=availabilitySelection.id;$('availabilityDate').value=availabilitySelection.effective;return;
+  $('availabilityStaff').onchange=()=>{
+    if(availabilityDirty&&!confirm('Discard unsaved availability changes for this staff member?')){
+      $('availabilityStaff').value=availabilitySelection.id;
+      return;
     }
-    availabilityDirty=false;renderAvailability();
+    pendingAvailability=[];availabilityDirty=false;renderAvailability();
+  };
+  $('availabilityDate').onchange=()=>{
+    if(availabilityDirty&&!confirm('Change the date and discard edits to the current availability range?')){
+      $('availabilityDate').value=availabilitySelection.effective;
+      return;
+    }
+    availabilityDirty=Boolean(pendingAvailability.length);renderAvailability();
+  };
+  $('availabilityAddWeek').onclick=()=>{
+    if(!$('availabilityForm').reportValidity())return;
+    const entry=availabilityEntry();
+    entry.effective_to ||= offset(entry.effective_from,6);
+    if(pendingAvailability.some(saved=>saved.effective_from<=entry.effective_to&&saved.effective_to>=entry.effective_from)){
+      setMessage('Choose a date range that does not overlap a pending range.',true);
+      return;
+    }
+    pendingAvailability.push(entry);
+    $('availabilityDate').value=offset(entry.effective_to,1);
+    renderAvailability(entry.windows);
+    if(!$('availabilityEnd').value)$('availabilityEnd').value=offset($('availabilityDate').value,6);
+    availabilityDirty=true;
+  };
+  $('availabilityQueue').onclick=event=>{
+    const button=event.target.closest('[data-remove-availability]');
+    if(!button)return;
+    pendingAvailability.splice(Number(button.dataset.removeAvailability),1);
+    renderAvailabilityQueue();
   };
   $('availabilityForm').onsubmit=event=>{event.preventDefault();operation(async()=>{
-    const sid=$('availabilityStaff').value,effective=$('availabilityDate').value,old=data.availability.find(r=>r.staff_id===sid&&r.effective_from===effective),windows={};
-    $('availabilityGrid').querySelectorAll('[data-weekday]').forEach(row=>{const state=row.querySelector('select').value;windows[row.dataset.weekday]=state==='unknown'?null:state==='unavailable'?[]:[{start:row.querySelector('[data-start]').value,end:row.querySelector('[data-end]').value}];});
-    await api('/availability',{staff_id:sid,effective_from:effective,revision:old?.revision||0,windows});await load();setMessage('Availability saved. Managers will see conflicts before publication.');
+    if($('availabilityActions').hidden)return;
+    const result=await api('/availability',{
+      staff_id:$('availabilityStaff').value,profiles:[...pendingAvailability,availabilityEntry()]
+    });
+    await load();
+    setMessage(`Saved ${result.profiles_saved} availability ${result.profiles_saved===1?'range':'ranges'}.`);
   });};
   function fillExchange(){
     const sid=$('swapTarget').value;
     const opts=data.team_shifts.filter(s=>s.staff_id===sid);
-    $('swapExchange').innerHTML=`<option value="">${opts.length?'Cover only — no return shift':'Cover only — colleague shift times are hidden for privacy'}</option>`+opts.map(s=>`<option value="${safe(s.id)}">${safe(summary(s))}</option>`).join('');
+    $('swapExchange').innerHTML=`<option value="">${opts.length?'Cover only — no return shift':'Cover only — no colleague shift in this week'}</option>`+opts.map(s=>`<option value="${safe(s.id)}">${safe(summary(s))}</option>`).join('');
   }
   $('swapOpen').onclick=()=>{const mine=data.team_shifts.filter(s=>s.staff_id===data.actor.staff_id);if(!mine.length){setMessage('You have no published shifts in the selected week.',true);return;}$('swapForm').reset();$('swapSource').innerHTML=mine.map(s=>`<option value="${safe(s.id)}">${safe(summary(s))}</option>`).join('');$('swapTarget').innerHTML=data.staff.filter(s=>s.id!==data.actor.staff_id).map(s=>`<option value="${safe(s.id)}">${safe(s.name)}</option>`).join('');fillExchange();$('swapDialog').showModal();};$('swapTarget').onchange=fillExchange;
   $('swapForm').onsubmit=event=>{event.preventDefault();operation(async()=>{await api('/swaps',{week_start:week,source_id:$('swapSource').value,target_staff_id:$('swapTarget').value,target_shift_id:$('swapExchange').value,reason:$('swapReason').value});await load();setMessage('Request sent to the colleague’s in-app inbox. Manager approval is still required.');},'swapDialog');};
   $('swapList').onclick=event=>{const button=event.target.closest('[data-swap-action]');if(!button)return;const request=data.swaps.find(r=>r.id===button.dataset.id),action=button.dataset.swapAction;const reason=['approve','reject'].includes(action)?prompt('Decision reason (required). Approval rechecks overlaps, leave and availability:'):'';if(reason===null)return;operation(async()=>{await api('/swaps/decide',{id:request.id,revision:request.revision,action,reason});await load();setMessage('Request updated; affected staff have in-app updates.');});};
   $('inboxList').onclick=event=>{const button=event.target.closest('[data-notification]');if(!button)return;operation(async()=>{await api('/inbox',{id:button.dataset.notification,action:button.dataset.action});await load();setMessage('Notification updated.');});};$('inboxRefresh').onclick=()=>operation(load);
-  $('loginOpen').onclick=()=>$('loginDialog').showModal();$('loginForm').onsubmit=async event=>{event.preventDefault();await operation(async()=>{if(dirty&&!confirm('Discard unsaved edits and switch account?'))return;const response=await fetch('/api/staffbase/auth/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(event.target)))});const result=await response.json();if(!response.ok||!result.token)throw Error(result.error||'Sign-in failed');localStorage.setItem('sb_jwt',result.token);switchedAccount=true;await load();setMessage('Signed in to the staff scheduling workspace.');},'loginDialog');};
+  $('loginOpen').onclick=()=>$('loginDialog').showModal();$('loginForm').onsubmit=async event=>{event.preventDefault();await operation(async()=>{if(dirty&&!confirm('Discard unsaved edits and switch account?'))return;const response=await fetch('/api/staffbase/auth/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(event.target)))});const result=await response.json();if(!response.ok||!result.token)throw Error(result.error||'Sign-in failed');localStorage.setItem('sb_jwt',result.token);switchedAccount=true;$('availabilityStaff').value='';await load();setMessage('Signed in to the staff scheduling workspace.');},'loginDialog');};
   window.addEventListener('beforeunload',event=>{if(dirty||availabilityDirty){event.preventDefault();event.returnValue='';}});
   setInterval(async()=>{
     if(busy||document.hidden||!data)return;

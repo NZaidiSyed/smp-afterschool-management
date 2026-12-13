@@ -4695,12 +4695,13 @@ class Handler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/staffbase/session":
             if parse_qs(parsed.query).get("centre") == ["1"]:
-                if not self.require_auth() or not self.require_permission("manage_staff"):
+                if not self.require_auth():
                     return True
                 access = self.auth_access
                 email = access.get("email") or ""
                 name = access.get("display_name") or email
-                roles = {"Owner": "principal_owner", "Admin": "administrator", "Office Manager": "office_manager"}
+                roles = {"Owner": "principal_owner", "Admin": "administrator", "Office Manager": "office_manager",
+                         "Office Assistant": "office_assistant", "Staff": "staff"}
                 self.send_json({"user": {
                     "id": email, "name": name, "email": email,
                     "role": roles[normalize_role(access.get("role"))],
@@ -5378,9 +5379,6 @@ class Handler(SimpleHTTPRequestHandler):
                     actor = self.actor_email()
                     matching = next((r for r in staff if str(r["email"] or "").lower() == actor.lower() and r["active"]), None)
                     actor_id = matching["id"] if matching else None
-                    if not manager and actor_id is None:
-                        self.send_json({"ok": False, "error": "A linked staff account is required"}, 403)
-                        return
                 if not PG_MODE:
                     conn.execute("BEGIN IMMEDIATE")
                 store = Scheduler(conn, f"{org or 'local'}:{branch}", staff, actor, staff_id=actor_id,

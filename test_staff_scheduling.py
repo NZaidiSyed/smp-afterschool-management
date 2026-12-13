@@ -52,6 +52,36 @@ class SchedulingTests(unittest.TestCase):
         self.assertIsNone(staff['revision'])
         self.assertEqual(staff['audit'],[])
 
+    def test_team_reads_published_shifts_and_availability_without_private_notes(self):
+        self.publish([self.shift(), self.shift('b', 's2', notes='Private shift note')])
+        self.store.save({'week_start': WEEK, 'revision': 1, 'shifts': [self.shift(end='19:00')]})
+        staff = self.as_user('a', False).snapshot(WEEK)
+        self.assertEqual({row['staff_id'] for row in staff['shifts']}, {'a', 'b'})
+        self.assertEqual(next(row for row in staff['shifts'] if row['staff_id']=='b')['notes'], '')
+        self.assertEqual(next(row for row in staff['shifts'] if row['staff_id']=='a')['end'], '18:00')
+        self.assertTrue(any(row['staff_id']=='b' for row in staff['availability']))
+        self.assertNotIn('updated_by', staff['availability'][0])
+        other = self.as_user('a', False, scope='org:other').snapshot(WEEK)
+        self.assertEqual(other['shifts'], [])
+        self.assertEqual(other['availability'], [])
+
+    def test_multi_week_availability_expires_and_rejects_stale_batch_atomically(self):
+        staff = self.as_user('a', False)
+        first = {'effective_from': '2026-11-02', 'effective_to': '2026-11-08',
+                 'revision': 0, 'windows': {'1': []}}
+        second = {'effective_from': '2026-11-09', 'effective_to': '2026-11-15',
+                  'revision': 0, 'windows': {'1': [{'start': '15:00', 'end': '16:00'}]}}
+        with self.assertRaises(SchedulingConflict):
+            staff.availability({'profiles': [first, {**second, 'revision': 1}]})
+        self.assertFalse(any(row['effective_from']=='2026-11-02' for row in staff.availability_rows()))
+        with self.assertRaises(SchedulingError):
+            staff.availability({'profiles': [{**first, 'effective_to': '2026-11-10'}, second]})
+        self.assertEqual(staff.availability({'profiles': [first, second]})['profiles_saved'], 2)
+        for day in ('2026-11-03', '2026-11-10'):
+            self.assertTrue(staff.checks([self.shift(day=day)])['conflicts'])
+        self.assertFalse(staff.checks([self.shift(day='2026-11-17')])['conflicts'])
+        self.assertTrue(staff.checks([self.shift(day='2026-11-08')])['warnings'])
+
     def test_staff_cannot_save_publish_or_copy(self):
         staff=self.as_user('a',False)
         for action in (staff.save,staff.publish,staff.copy):

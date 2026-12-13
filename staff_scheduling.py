@@ -83,6 +83,7 @@ def ensure_schema(conn, pg=False):
         '''CREATE TABLE IF NOT EXISTS scheduler_availability (
             scope TEXT NOT NULL, staff_id TEXT NOT NULL, effective_from TEXT NOT NULL,
             revision INTEGER NOT NULL, windows_json TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
+            effective_to TEXT,
             PRIMARY KEY(scope,staff_id,effective_from))''',
         '''CREATE TABLE IF NOT EXISTS scheduler_swaps (
             id TEXT PRIMARY KEY, scope TEXT NOT NULL, week_start TEXT NOT NULL,
@@ -102,6 +103,10 @@ def ensure_schema(conn, pg=False):
     ]
     for sql in statements:
         conn.execute(sql)
+    if pg:
+        conn.execute('ALTER TABLE scheduler_availability ADD COLUMN IF NOT EXISTS effective_to TEXT')
+    elif not any(row[1] == 'effective_to' for row in conn.execute('PRAGMA table_info(scheduler_availability)')):
+        conn.execute('ALTER TABLE scheduler_availability ADD COLUMN effective_to TEXT')
     if pg:
         roles={r['rolname'] for r in conn.execute("SELECT rolname FROM pg_roles WHERE rolname IN ('anon','authenticated')").fetchall()}
         for table in ('scheduler_locks','scheduler_weeks','scheduler_availability','scheduler_swaps','scheduler_notifications','scheduler_audit'):
@@ -188,7 +193,8 @@ class Scheduler:
             for other in shifts:
                 if shift['id']<other['id'] and sid==other['staff_id'] and shift['day']==other['day'] and begin<minutes(other['end']) and end>minutes(other['start']):
                     errors.append(f'{name}: overlapping shifts on {shift["day"]}')
-            records=[a for a in availability if a['staff_id']==sid and a['effective_from']<=shift['day']]
+            records=[a for a in availability if a['staff_id']==sid and a['effective_from']<=shift['day']
+                     and (a['effective_to'] is None or a['effective_to']>=shift['day'])]
             windows=json.loads(records[-1]['windows_json']) if records else {}
             key=str(date.fromisoformat(shift['day']).weekday())
             if key not in windows or windows[key] is None:
@@ -270,35 +276,62 @@ class Scheduler:
         sid=str(payload.get('staff_id') or self.staff_id or '')
         if sid not in self.staff or (not self.manager and sid!=self.staff_id):
             raise SchedulingDenied('You can only update your own availability')
-        effective=date.fromisoformat(str(payload.get('effective_from'))).isoformat()
-        windows=payload.get('windows')
-        if not isinstance(windows,dict) or set(windows)-set(map(str,range(7))):
-            raise SchedulingError('Availability must use weekdays 0–6')
-        for values in windows.values():
-            if values is None:
-                continue
-            if not isinstance(values,list) or len(values)>1:
-                raise SchedulingError('Provide at most one availability window per day')
-            last=-1
-            for window in sorted(values,key=lambda w:minutes(w['start'])):
-                start,end=minutes(window['start']),minutes(window['end'])
-                if end<=start or start<last:
-                    raise SchedulingError('Availability windows must be valid and cannot overlap')
-                last=end
-        old=self.q('SELECT revision FROM scheduler_availability WHERE scope=? AND staff_id=? AND effective_from=?',(self.scope,sid,effective)).fetchone()
-        revision=old['revision'] if old else 0
-        if int(payload.get('revision',-1))!=revision:
-            raise SchedulingConflict('Availability changed on another device. Refresh before saving.')
-        self.q('''INSERT INTO scheduler_availability VALUES (?,?,?,?,?,?,?)
-            ON CONFLICT(scope,staff_id,effective_from) DO UPDATE SET revision=excluded.revision,windows_json=excluded.windows_json,updated_by=excluded.updated_by,updated_at=excluded.updated_at''',
-            (self.scope,sid,effective,revision+1,compact(windows),self.actor,self.now))
-        self.audit('availability',{'staff_id':sid,'effective_from':effective,'windows':windows,'revision':revision+1})
+        entries = payload.get('profiles', [payload])
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 52:
+            raise SchedulingError('Provide between 1 and 52 availability profiles.')
+        profiles = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise SchedulingError('Provide an availability profile for each date range.')
+            effective = date.fromisoformat(str(entry.get('effective_from'))).isoformat()
+            end_value = entry.get('effective_to')
+            effective_to = date.fromisoformat(str(end_value)).isoformat() if end_value else None
+            if effective_to and effective_to < effective:
+                raise SchedulingError('Effective to must be on or after Effective from.')
+            windows = entry.get('windows')
+            if not isinstance(windows, dict) or set(windows) - set(map(str, range(7))):
+                raise SchedulingError('Availability must use weekdays 0–6')
+            for values in windows.values():
+                if values is None:
+                    continue
+                if not isinstance(values, list) or len(values) > 1:
+                    raise SchedulingError('Provide at most one availability window per day')
+                for window in values:
+                    if not isinstance(window, dict) or minutes(window.get('end')) <= minutes(window.get('start')):
+                        raise SchedulingError('Availability windows must have an end time after their start.')
+            old = self.q(
+                'SELECT revision FROM scheduler_availability WHERE scope=? AND staff_id=? AND effective_from=?',
+                (self.scope, sid, effective),
+            ).fetchone()
+            revision = old['revision'] if old else 0
+            if int(entry.get('revision', -1)) != revision:
+                raise SchedulingConflict('Availability changed on another device. Refresh before saving.')
+            profiles.append((effective, effective_to, windows, revision + 1))
+
+        profiles.sort(key=lambda profile: profile[0])
+        for previous, following in zip(profiles, profiles[1:]):
+            if previous[1] is None or previous[1] >= following[0]:
+                raise SchedulingError('Availability profiles in one save must have separate date ranges.')
+
+        for effective, effective_to, windows, revision in profiles:
+            self.q("""INSERT INTO scheduler_availability
+                (scope,staff_id,effective_from,revision,windows_json,updated_by,updated_at,effective_to)
+                VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(scope,staff_id,effective_from) DO UPDATE SET revision=excluded.revision,
+                windows_json=excluded.windows_json,updated_by=excluded.updated_by,
+                updated_at=excluded.updated_at,effective_to=excluded.effective_to""",
+                (self.scope, sid, effective, revision, compact(windows), self.actor, self.now, effective_to))
+            self.audit('availability', {'staff_id': sid, 'effective_from': effective,
+                                        'effective_to': effective_to, 'windows': windows, 'revision': revision})
         if not self.manager:
-            day=date.fromisoformat(effective)
-            self.notify_managers(f'availability:{sid}:{effective}:{revision+1}', 'Staff availability changed',
-                                 f'{self.staff[sid]["name"]} updated availability effective {effective}. Review unpublished schedules.',
-                                 (day-timedelta(days=day.weekday())).isoformat())
-        return {'ok':True}
+            effective, _, _, revision = profiles[0]
+            day = date.fromisoformat(effective)
+            self.notify_managers(
+                f'availability:{sid}:{effective}:{revision}', 'Staff availability changed',
+                f'{self.staff[sid]["name"]} updated availability effective {effective}. Review unpublished schedules.',
+                (day - timedelta(days=day.weekday())).isoformat(),
+            )
+        return {'ok': True, 'profiles_saved': len(profiles)}
 
     def request_swap(self, payload):
         if not self.staff_id or self.staff_id not in self.staff:
@@ -390,13 +423,14 @@ class Scheduler:
     def snapshot(self, week):
         row=self.week(week)
         published=json.loads(row['published_json']);draft=json.loads(row['draft_json'])
-        shifts=draft if self.manager else [s for s in published if s['staff_id']==self.staff_id]
-        # Published team shifts are visible to managers only.
-        team=[{k:s[k] for k in ('id','staff_id','day','start','end','kind')} for s in published
-              if self.manager or s['staff_id']==self.staff_id]
+        shifts = draft if self.manager else self.shared_shifts(published)
+        team = [{k:s[k] for k in ('id','staff_id','day','start','end','kind')} for s in published]
         inbox=[dict(r) for r in self.q('SELECT * FROM scheduler_notifications WHERE scope=? AND staff_id=? ORDER BY created_at DESC LIMIT 100',(self.scope,self.staff_id or '')).fetchall()]
         swaps=[r for r in self.swap_rows() if self.manager or self.staff_id in (r['owner_id'],r['target_id'])]
-        availability=[r for r in self.availability_rows() if self.manager or r['staff_id']==self.staff_id]
+        availability = [
+            {k: r[k] for k in ('staff_id', 'effective_from', 'effective_to', 'revision', 'windows_json')}
+            for r in self.availability_rows() if r['staff_id'] in self.staff
+        ]
         receipts=[dict(r) for r in self.q('SELECT staff_id,created_at,read_at,acknowledged_at FROM scheduler_notifications WHERE scope=? AND week_start=? AND schedule_revision=?',(self.scope,row['week_start'],row['published_revision'])).fetchall()] if self.manager and row['published_revision'] else []
         return {'ok':True,'actor':{'name':self.actor,'staff_id':self.staff_id,'manager':self.manager},
                 'week_start':row['week_start'],'revision':row['revision'] if self.manager else None,
@@ -406,6 +440,12 @@ class Scheduler:
                 'availability':availability,'swaps':swaps,'inbox':inbox,'receipts':receipts,
                 'checks':self.checks(draft) if self.manager else {'conflicts':[],'warnings':[]},
                 'audit':[dict(r) for r in self.q('SELECT * FROM scheduler_audit WHERE scope=? ORDER BY created_at DESC LIMIT 75',(self.scope,)).fetchall()] if self.manager else []}
+
+    def shared_shifts(self, published):
+        return [
+            {**shift, 'notes': ''} if shift['staff_id'] != self.staff_id else shift
+            for shift in published
+        ]
 
     def month_snapshot(self, month_str=None):
         month_key, first_day, last_day, mondays = month_bounds_and_weeks(month_str)
@@ -450,17 +490,17 @@ class Scheduler:
                     'checks': chk,
                 })
             else:
-                mine_pub = [s for s in in_month_pub if s['staff_id'] == self.staff_id]
-                visible_shifts.extend(mine_pub)
-                published_shifts.extend(mine_pub)
+                shared = self.shared_shifts(in_month_pub)
+                visible_shifts.extend(shared)
+                published_shifts.extend(shared)
                 weeks_out.append({
                     'week_start': ws,
                     'revision': None,
                     'published_revision': row['published_revision'],
                     'published_at': row['published_at'],
                     'has_unpublished_changes': False,
-                    'shift_count': len(mine_pub),
-                    'published_shift_count': len(mine_pub),
+                    'shift_count': len(shared),
+                    'published_shift_count': len(shared),
                 })
 
         visible_shifts.sort(key=lambda s: (s['day'], s['start'], s['staff_id'], s['id']))
