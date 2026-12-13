@@ -1,5 +1,6 @@
 """Staff check-in/check-out, geofence verification, and scheduled-vs-actual attendance ledger."""
 import csv
+import hashlib
 import io
 import json
 import math
@@ -144,6 +145,7 @@ def ensure_schema(conn, pg=False):
             )
             """
         )
+        conn.execute("ALTER TABLE public.staff_timesheet_approvals ADD COLUMN IF NOT EXISTS reviewed_digest TEXT NOT NULL DEFAULT ''")
         roles = {
             r["rolname"]
             for r in conn.execute("SELECT rolname FROM pg_roles WHERE rolname IN ('anon', 'authenticated')").fetchall()
@@ -172,6 +174,10 @@ def ensure_schema(conn, pg=False):
             )
             """
         )
+
+        approval_cols = {r["name"] for r in conn.execute("PRAGMA table_info(staff_timesheet_approvals)")}
+        if "reviewed_digest" not in approval_cols:
+            conn.execute("ALTER TABLE staff_timesheet_approvals ADD COLUMN reviewed_digest TEXT NOT NULL DEFAULT ''")
 
 
 def _branch_filter_sql(pg=False, branch_id=None, org_id=None, alias=""):
@@ -487,7 +493,7 @@ def correct_or_review_punch(
     """Manager-only: add a missed punch, correct times, or approve/reject a pending GPS exception."""
     ensure_schema(conn, pg=pg)
     action = str(action or "save").strip().lower()
-    if action not in {"save", "approve", "reject", "delete"}:
+    if action not in {"save", "approve", "reject", "delete", "absence"}:
         raise StaffAttendanceError("Unsupported correction action.")
     z = _zone(tz_name)
     now_iso = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
@@ -536,6 +542,29 @@ def correct_or_review_punch(
     if not punch_date:
         raise StaffAttendanceError("Date is required.")
     day = date.fromisoformat(str(punch_date)[:10])
+    if action == "absence":
+        reason = str(notes or "").strip()
+        if not staff_id or not reason or day >= (now or datetime.now(timezone.utc)).astimezone(z).date():
+            raise StaffAttendanceError("Select a staff member, a past date, and enter a reason.")
+        staff_key = str(staff_id) if pg else int(staff_id)
+        existing = _q(conn, f"""SELECT 1 FROM {punch_table}
+            WHERE {pb_sql} AND staff_id=? AND punch_date=?
+            AND (approval_status != 'rejected' OR source='confirmed_absence')""",
+            (*pb_args, staff_key, day.isoformat()), pg=pg).fetchone()
+        if existing:
+            raise StaffAttendanceConflict("This day already has a punch or a confirmed absence.")
+        scope_columns = "organization_id, " if pg else ""
+        scope_value = "?, " if pg else ""
+        values = (org_id,) if pg else ()
+        row = _q(conn, f"""
+            INSERT INTO {punch_table}
+                ({scope_columns}branch_id, staff_id, punch_date, source, notes, approval_status,
+                 approved_by, approved_at, edited_by, edited_at)
+            VALUES ({scope_value}?, ?, ?, 'confirmed_absence', ?, 'rejected', ?, ?, ?, ?)
+            RETURNING *
+        """, (*values, branch_id, staff_key, day.isoformat(), reason, actor, now_iso, actor, now_iso), pg=pg).fetchone()
+        return _normalize_punch_row(row, tz_name)
+
     if not clock_in_hhmm:
         raise StaffAttendanceError("Clock-in time is required.")
     t_in = parse_hhmm(clock_in_hhmm)
@@ -621,41 +650,45 @@ def correct_or_review_punch(
     return _normalize_punch_row(row, tz_name)
 
 
-def set_timesheet_approval(conn, *, pg=False, scope, period_start, period_end, staff_ids, status, actor, notes="", now=None):
-    """Persist approval or reversal for one or more staff timesheets in a date range."""
-    ensure_schema(conn, pg=pg)
+def require_payroll_ready(ledger):
+    rows = [row for row in ledger["summaries"] if row["hasActivity"]]
+    if not rows:
+        raise StaffAttendanceConflict("There are no timesheets to export for this period.")
+    if ledger["periodEnd"] >= ledger["today"]:
+        raise StaffAttendanceConflict("Payroll can be exported after the period ends.")
+    if any(row["reviewRequired"] or row["approvalStatus"] != "approved" for row in rows):
+        raise StaffAttendanceConflict("Resolve exceptions and approve every timesheet before exporting payroll.")
+    return rows
+
+
+def set_timesheet_approval(conn, *, pg=False, scope, ledger, staff_ids, status, actor, notes="", now=None):
+    """Persist approval of the reviewed inputs, or undo it, in the active branch."""
     status = str(status or "approved").strip().lower()
     if status not in {"approved", "pending"}:
         raise StaffAttendanceError("Status must be 'approved' or 'pending'.")
-    p_start = date.fromisoformat(str(period_start)[:10]).isoformat()
-    p_end = date.fromisoformat(str(period_end)[:10]).isoformat()
+    rows = {row["staffId"]: row for row in ledger["summaries"] if row["hasActivity"]}
+    ids = dict.fromkeys(map(str, staff_ids))
+    if ids.keys() - rows.keys():
+        raise StaffAttendanceError("Select staff with timesheet activity in this branch and period.")
+    if status == "approved" and any(rows[sid]["reviewRequired"] for sid in ids):
+        raise StaffAttendanceConflict("Resolve open, missed, and pending punches before approving.")
     now_iso = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
     table = "public.staff_timesheet_approvals" if pg else "staff_timesheet_approvals"
+    period = (scope, ledger["periodStart"], ledger["periodEnd"])
 
-    updated = 0
-    for sid in staff_ids:
-        sid_str = str(sid)
+    for sid in ids:
         if status == "pending":
-            _q(conn, f"DELETE FROM {table} WHERE scope=? AND period_start=? AND period_end=? AND staff_id=?", (scope, p_start, p_end, sid_str), pg=pg)
+            _q(conn, f"DELETE FROM {table} WHERE scope=? AND period_start=? AND period_end=? AND staff_id=?", (*period, sid), pg=pg)
         else:
-            _q(
-                conn,
-                f"""
-                INSERT INTO {table} (scope, period_start, period_end, staff_id, status, approved_by, approved_at, notes)
-                VALUES (?, ?, ?, ?, 'approved', ?, ?, ?)
+            _q(conn, f"""
+                INSERT INTO {table}
+                    (scope, period_start, period_end, staff_id, status, approved_by, approved_at, notes, reviewed_digest)
+                VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?)
                 ON CONFLICT (scope, period_start, period_end, staff_id)
-                DO UPDATE SET status='approved', approved_by=excluded.approved_by, approved_at=excluded.approved_at, notes=excluded.notes
-                """ if not pg else f"""
-                INSERT INTO {table} (scope, period_start, period_end, staff_id, status, approved_by, approved_at, notes)
-                VALUES (?, ?, ?, ?, 'approved', ?, ?, ?)
-                ON CONFLICT (scope, period_start, period_end, staff_id)
-                DO UPDATE SET status='approved', approved_by=EXCLUDED.approved_by, approved_at=EXCLUDED.approved_at, notes=EXCLUDED.notes
-                """,
-                (scope, p_start, p_end, sid_str, actor, now_iso, str(notes or "")),
-                pg=pg,
-            )
-        updated += 1
-    return {"ok": True, "updated": updated, "status": status}
+                DO UPDATE SET status='approved', approved_by=excluded.approved_by,
+                    approved_at=excluded.approved_at, notes=excluded.notes, reviewed_digest=excluded.reviewed_digest
+                """, (*period, sid, actor, now_iso, str(notes or ""), rows[sid]["reviewDigest"]), pg=pg)
+    return {"ok": True, "updated": len(ids), "status": status}
 
 
 def _load_scheduled_shifts(conn, *, pg=False, scope, branch_id, org_id, start_d, end_d):
@@ -766,6 +799,9 @@ def build_ledger(
     end_d = date.fromisoformat(str(end_date)[:10])
     if end_d < start_d:
         raise StaffAttendanceError("End date must be on or after start date.")
+
+    if (end_d - start_d).days >= 93:
+        raise StaffAttendanceError("Select a timesheet period of 93 days or fewer.")
 
     z = _zone(tz_name)
     today_local = (now or datetime.now(timezone.utc)).astimezone(z).date().isoformat()
@@ -887,6 +923,7 @@ def build_ledger(
             day_late = False
             day_open = False
             day_pending = False
+            missing_punch = False
 
             for p in day_punches:
                 if p["approvalStatus"] == "rejected":
@@ -904,8 +941,9 @@ def build_ledger(
                 shifts_scheduled += len(day_shifts)
             if any(p["approvalStatus"] != "rejected" for p in day_punches):
                 shifts_worked += 1
-            elif d_iso < today_local and day_shifts:
+            elif d_iso < today_local and day_shifts and not any(p["source"] == "confirmed_absence" for p in day_punches):
                 missed_punch_count += 1
+                missing_punch = True
 
             # Late check: first non-rejected clock-in > 5 min after earliest scheduled start
             if day_shifts and day_punches:
@@ -927,6 +965,7 @@ def build_ledger(
                 "actualHours": round(day_actual_mins / 60.0, 2),
                 "late": day_late,
                 "openPunch": day_open,
+                "missingPunch": missing_punch,
                 "pendingReview": day_pending,
             })
 
@@ -939,6 +978,15 @@ def build_ledger(
         ot_pay = round(ot_h * rate * 1.5, 2)
         gross_pay = round(reg_pay + ot_pay, 2)
         appr = approval_map.get(sid)
+        # Hash the source rows and pay inputs so corrections or rate changes require fresh approval.
+        review_data = [rate, ot_cap, daily_rows]
+        digest = hashlib.sha256(json.dumps(review_data, sort_keys=True).encode()).hexdigest()
+        has_open_punch = any(
+            punch["status"] == "in" and punch["approvalStatus"] != "rejected"
+            for day in daily_rows for punch in day["punches"]
+        )
+        review_required = bool(pending_count or missed_punch_count or has_open_punch)
+        approved = appr and appr["reviewed_digest"] == digest and not review_required
         summary_entry = {
             "staffId": sid,
             "staffName": m.get("staff_name") or "",
@@ -954,7 +1002,9 @@ def build_ledger(
             "lateCount": late_count,
             "missedPunchCount": missed_punch_count,
             "pendingReviewCount": pending_count,
-            "approvalStatus": appr["status"] if appr else "pending",
+            "hasActivity": has_activity,
+            "reviewRequired": review_required,
+            "approvalStatus": "approved" if approved else "changed" if appr else "pending",
             "approvedBy": appr["approved_by"] if appr else "",
             "approvedAt": appr["approved_at"] if appr else "",
             "todayStatus": today_status.get(sid),
@@ -962,6 +1012,7 @@ def build_ledger(
         }
         if is_manager:
             summary_entry.update({
+                "reviewDigest": digest,
                 "hourlyRate": rate,
                 "regularPay": reg_pay,
                 "overtimePay": ot_pay,

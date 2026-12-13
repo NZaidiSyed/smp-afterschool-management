@@ -23,6 +23,7 @@ from attendance import DEFAULT_CENTRE_TIMEZONE
 from staff_scheduling import Scheduler, SchedulingDenied, SchedulingError, ensure_schema as ensure_scheduler_schema
 from staff_schedule_import import apply_schedule_workbook_import, parse_schedule_workbook
 from staff_attendance import (
+    StaffAttendanceConflict,
     StaffAttendanceError,
     build_ledger as build_staff_attendance_ledger,
     correct_or_review_punch,
@@ -31,6 +32,7 @@ from staff_attendance import (
     format_local_time,
     parse_punch_dt,
     record_punch as record_staff_punch,
+    require_payroll_ready,
     set_timesheet_approval,
 )
 
@@ -1933,9 +1935,11 @@ def staff_data_snapshot(conn, staff_id=None):
     today = datetime.now(ZoneInfo(tz_name)).date().isoformat()
     
     is_manager = False
+    can_view_pay = False
     if staff_id:
         if str(staff_id) == "9999":
             is_manager = True
+            can_view_pay = not PG_MODE
         else:
             if PG_MODE:
                 role_row = conn.execute("SELECT role_title, role FROM public.staff_members WHERE id=%s", (str(staff_id),)).fetchone()
@@ -1944,8 +1948,8 @@ def staff_data_snapshot(conn, staff_id=None):
             if role_row:
                 rd = rowdict(role_row)
                 role_val = str(rd.get("role") or rd.get("role_title") or "").lower().strip()
-                if role_val in ["manager", "admin", "administrator", "owner", "principal_owner", "principal", "office_manager", "office manager"]:
-                    is_manager = True
+                can_view_pay = staff_portal_role(role_val) in STAFF_PORTAL_ADMIN_ROLES
+                is_manager = can_view_pay or staff_portal_role(role_val) == "office_manager"
     
     if PG_MODE:
         members = conn.execute("SELECT id::text as id, staff_name, email, role_title, role, subject, phone, pin, hourly_rate, (COALESCE(pin,'') <> '' OR COALESCE(pin_hash,'') <> '') AS has_pin, active FROM public.staff_members").fetchall()
@@ -1961,7 +1965,7 @@ def staff_data_snapshot(conn, staff_id=None):
         swaps = conn.execute("SELECT * FROM shift_swap_requests").fetchall()
 
     schedules = scheduler_published_rows(conn, week_start, schedules)
-    users = [staff_portal_profile(member, include_rate=is_manager) for member in members]
+    users = [staff_portal_profile(member, include_rate=can_view_pay) for member in members]
 
     schedule = None
     publication = scheduler_publication(conn, week_start)
@@ -5604,9 +5608,11 @@ class Handler(SimpleHTTPRequestHandler):
                     for r in staff_rows
                 ]
                 manager_roles = {"owner", "admin", "administrator", "principal_owner", "principal", "office manager", "office_manager", "manager"}
+                can_view_pay = False
                 if staff_actor is not None:
                     if str(staff_actor) == "9999" and not PG_MODE:
                         manager = True
+                        can_view_pay = True
                         actor = "local-admin"
                         actor_id = None
                     else:
@@ -5615,10 +5621,12 @@ class Handler(SimpleHTTPRequestHandler):
                             self.send_json({"ok": False, "error": "Staff account is inactive or outside this branch"}, 403)
                             return
                         manager = str(selected["role"]).lower() in manager_roles
+                        can_view_pay = staff_portal_role(selected["role"]) in STAFF_PORTAL_ADMIN_ROLES
                         actor = selected["email"] or selected["name"]
                         actor_id = selected["id"]
                 else:
                     manager = "manage_staff" in ROLE_PERMISSIONS.get(normalize_role((self.auth_access or {}).get("role")), set())
+                    can_view_pay = normalize_role((self.auth_access or {}).get("role")) in {"Owner", "Admin"}
                     actor = self.actor_email()
                     matching = next((r for r in staff_list if str(r["email"] or "").lower() == actor.lower() and r["active"]), None)
                     actor_id = matching["id"] if matching else None
@@ -5646,6 +5654,10 @@ class Handler(SimpleHTTPRequestHandler):
 
                 qs = parse_qs(parsed.query)
                 if not write and parsed.path in {"/api/staff-attendance/ledger", "/api/staff-attendance/export.csv"}:
+                    include_pay = qs.get("include_pay") == ["1"]
+                    if include_pay and not can_view_pay:
+                        self.send_json({"ok": False, "error": "Only administrators can access payroll rates."}, 403)
+                        return
                     if parsed.path == "/api/staff-attendance/export.csv" and not manager:
                         self.send_json({"ok": False, "error": "Only managers can export payroll CSVs."}, 403)
                         return
@@ -5670,8 +5682,20 @@ class Handler(SimpleHTTPRequestHandler):
                         weekly_ot_threshold=40.0,
                     )
                     if parsed.path == "/api/staff-attendance/export.csv":
-                        include_pay = manager and qs.get("include_pay") == ["1"]
+                        if include_pay:
+                            if filter_sid:
+                                raise StaffAttendanceError("Payroll export covers the entire branch for the selected period.")
+                            ledger["summaries"] = require_payroll_ready(ledger)
+                            record_audit(
+                                conn, "staff_payroll_export", "staff_timesheet",
+                                f'{ledger["periodStart"]}..{ledger["periodEnd"]}',
+                                f'Payroll CSV generated for {len(ledger["summaries"])} staff',
+                                after={"branch": str(branch), "reviews": {
+                                    row["staffId"]: row["reviewDigest"] for row in ledger["summaries"]
+                                }}, actor_email=actor,
+                            )
                         csv_text = export_staff_attendance_csv(ledger, include_pay=include_pay).encode("utf-8")
+                        conn.commit()
                         prefix = "staff_payroll" if include_pay else "staff_attendance"
                         self.send_response(200)
                         self.send_header("Content-Type", "text/csv; charset=utf-8")
@@ -5680,6 +5704,29 @@ class Handler(SimpleHTTPRequestHandler):
                         self.end_headers()
                         self.wfile.write(csv_text)
                         return
+                    if not can_view_pay:
+                        for row in ledger["summaries"]:
+                            for key in ("hourlyRate", "regularPay", "overtimePay", "grossPay"):
+                                row.pop(key, None)
+                    if can_view_pay:
+                        audit_table = "public.audit_logs" if PG_MODE else "audit_logs"
+                        audit_scope = "organization_id=? AND " if PG_MODE else ""
+                        audit_params = (org, branch) if PG_MODE else (branch,)
+                        exports = execute(conn, f"""
+                            SELECT actor_email, created_at, after_json FROM {audit_table}
+                            WHERE {audit_scope}branch_id=? AND action='staff_payroll_export' AND entity_id=?
+                            ORDER BY created_at DESC, id DESC LIMIT 20
+                        """, (*audit_params, f'{ledger["periodStart"]}..{ledger["periodEnd"]}')).fetchall()
+                        reviews = {row["staffId"]: row["reviewDigest"] for row in ledger["summaries"] if row["hasActivity"]}
+                        ledger["payrollHistory"] = [
+                            {
+                                "actor": entry["actor_email"],
+                                "createdAt": str(entry["created_at"]),
+                                "outdated": branch_settings_dict(entry["after_json"]).get("reviews") != reviews,
+                            }
+                            for entry in exports
+                        ]
+                    ledger["canExportPayroll"] = can_view_pay
                     conn.commit()
                     self.send_json({"ok": True, **ledger})
                     return
@@ -5782,6 +5829,12 @@ class Handler(SimpleHTTPRequestHandler):
                     if not manager:
                         self.send_json({"ok": False, "error": "Only managers can review or edit punches."}, 403)
                         return
+                    correction_action = payload.get("action", "save")
+                    if correction_action in {"save", "absence"} and not str(payload.get("notes") or "").strip():
+                        raise StaffAttendanceError("Enter a reason for the attendance correction.")
+                    if correction_action in {"save", "absence"} and not payload.get("punch_id"):
+                        if not any(row["id"] == str(payload.get("staff_id")) for row in staff_list):
+                            raise StaffAttendanceError("Select a staff member in this branch.")
                     res = correct_or_review_punch(
                         conn,
                         pg=PG_MODE,
@@ -5817,12 +5870,25 @@ class Handler(SimpleHTTPRequestHandler):
                     staff_ids = payload.get("staff_ids") or []
                     if not isinstance(staff_ids, list) or not staff_ids:
                         raise StaffAttendanceError("Select at least one staff member to update approval.")
+                    ledger = build_staff_attendance_ledger(
+                        conn, pg=PG_MODE, scope=scope, org_id=org, branch_id=branch,
+                        tz_name=tz_name, start_date=payload.get("period_start"),
+                        end_date=payload.get("period_end"), is_manager=True,
+                    )
+                    if payload.get("status", "approved") == "approved":
+                        reviews = payload.get("reviews") or {}
+                        selected_ids = set(map(str, staff_ids))
+                        if not isinstance(reviews, dict) or any(
+                            row["staffId"] in selected_ids
+                            and reviews.get(row["staffId"]) != row["reviewDigest"]
+                            for row in ledger["summaries"]
+                        ):
+                            raise StaffAttendanceConflict("The timesheet has changed. Refresh and review the latest hours.")
                     res = set_timesheet_approval(
                         conn,
                         pg=PG_MODE,
                         scope=scope,
-                        period_start=payload.get("period_start"),
-                        period_end=payload.get("period_end"),
+                        ledger=ledger,
                         staff_ids=staff_ids,
                         status=payload.get("status", "approved"),
                         actor=actor,
@@ -5861,7 +5927,7 @@ class Handler(SimpleHTTPRequestHandler):
             desktop_role = staff_portal_role(db_role or pos_val)
                 
             return {
-                "id": d["id"],
+                "id": str(d["id"]) if PG_MODE else d["id"],
                 "name": d.get("staff_name") or "",
                 "email": d.get("email") or "",
                 "role": desktop_role,
@@ -6626,7 +6692,7 @@ class Handler(SimpleHTTPRequestHandler):
                     ).fetchone()
                     new_id = created_row["id"]
                 conn.commit()
-                created_profile = staff_portal_profile(created_row, include_rate=True)
+                created_profile = staff_portal_profile(created_row, include_rate=actor_role in STAFF_PORTAL_ADMIN_ROLES)
 
             # Send welcome email asynchronously/inline
             try:
@@ -7818,7 +7884,7 @@ class Handler(SimpleHTTPRequestHandler):
             return "public.staff_members", "id=? AND branch_id=? AND organization_id=?", (staff_id, branch, current_org_id(conn))
         return "staff_members", "id=? AND branch_id=?", (staff_id, branch)
 
-    def read_staffbase_profile(self, raw_id):
+    def read_staffbase_profile(self, raw_id, include_rate=False):
         try:
             with db() as conn:
                 table, condition, scope = self.staffbase_profile_scope(conn, raw_id)
@@ -7829,7 +7895,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if member is None:
                     self.send_json({"error": "Staff member not found in this branch."}, 404)
                     return
-                profile = staff_portal_profile(member, include_rate=True)
+                profile = staff_portal_profile(member, include_rate=include_rate)
                 self.send_json({"ok": True, "user": profile})
         except ValueError:
             self.send_json({"error": "Invalid staff record ID."}, 400)
@@ -7868,7 +7934,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if not PG_MODE:
                     conn.execute("BEGIN IMMEDIATE")
                 lock = " FOR UPDATE" if PG_MODE else ""
-                existing = execute(conn, f"SELECT role, role_title FROM {table} WHERE {condition}{lock}", scope).fetchone()
+                existing = execute(conn, f"SELECT role, role_title, hourly_rate FROM {table} WHERE {condition}{lock}", scope).fetchone()
                 if existing is None:
                     self.send_json({"error": "Staff member not found in this branch."}, 404)
                     return
@@ -7895,7 +7961,14 @@ class Handler(SimpleHTTPRequestHandler):
                     """, (name, email, role, dept, position, initials, phone, hourly_rate_val, pin or None,
                           hash_bcrypt(pin) if pin else None, hash_bcrypt(password) if password else None,
                           payload.get("active"), *scope)).fetchone()
-                profile = staff_portal_profile(member, include_rate=True)
+                profile = staff_portal_profile(member, include_rate=actor_role in STAFF_PORTAL_ADMIN_ROLES)
+                old_rate = float(ex_dict["hourly_rate"] or 0)
+                if hourly_rate_val is not None and hourly_rate_val != old_rate:
+                    actor = self.actor_email() if getattr(self, "auth_access", None) else f"staff:{self.staff_id}"
+                    record_audit(
+                        conn, "staff_hourly_rate_changed", "staff_member", raw_id, "Hourly rate changed",
+                        before={"hourly_rate": old_rate}, after={"hourly_rate": hourly_rate_val}, actor_email=actor,
+                    )
                 conn.commit()
             self.send_json({"ok": True, "user": profile})
         except (TypeError, ValueError) as exc:

@@ -22,6 +22,7 @@ from staff_attendance import (
     export_ledger_csv,
     record_punch,
     set_timesheet_approval,
+    StaffAttendanceError,
 )
 from staff_scheduling import Scheduler, ensure_schema as ensure_scheduler_schema
 
@@ -175,9 +176,22 @@ class StaffAttendanceTests(unittest.TestCase):
             self.assertEqual(row["missedPunchCount"], 1)
             self.assertEqual(row["approvalStatus"], "pending")
 
+            with self.assertRaisesRegex(StaffAttendanceError, "Resolve open"):
+                set_timesheet_approval(
+                    conn, scope=self.scope, ledger=ledger, staff_ids=[self.alex_id],
+                    status="approved", actor="mgr@test.edu",
+                )
+            correct_or_review_punch(
+                conn, branch_id=self.branch, actor="mgr@test.edu", punch_id=row["days"][1]["punches"][0]["id"],
+                punch_date="2026-12-02", clock_in_hhmm="15:00", clock_out_hhmm="18:00", notes="Verified checkout",
+            )
+            ledger = build_ledger(
+                conn, scope=self.scope, branch_id=self.branch, start_date="2026-11-30", end_date="2026-12-06",
+                is_manager=True, now=datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc),
+            )
             # Persist approval and verify in CSV export
             set_timesheet_approval(
-                conn, scope=self.scope, period_start="2026-11-30", period_end="2026-12-06",
+                conn, scope=self.scope, ledger=ledger,
                 staff_ids=[self.alex_id], status="approved", actor="mgr@test.edu",
             )
             ledger2 = build_ledger(

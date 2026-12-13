@@ -171,12 +171,33 @@ class Phase3OnboardingAndPayrollTests(unittest.TestCase):
             self.assertEqual(w_code, 200, w_res)
             self.assertTrue((app.DATA_DIR / "emails").exists())
 
-            # 5. Payroll CSV download returns pay columns for 2026-12-01..2026-12-07
-            csv_code, csv_text = call("/api/staff-attendance/export.csv?start=2026-12-01&end=2026-12-07&include_pay=1", owner_tok)
+            # Payroll requires the current approval and an administrator.
+            query = "?start=2026-12-01&end=2026-12-07"
+            export = f"/api/staff-attendance/export.csv{query}&include_pay=1"
+            self.assertEqual(call(export, mgr_tok)[0], 403)
+            self.assertEqual(call(export, owner_tok)[0], 409)
+            _, manager_ledger = call("/api/staff-attendance/ledger" + query, mgr_tok)
+            row = manager_ledger["summaries"][0]
+            self.assertNotIn("hourlyRate", row)
+            approval = {
+                "period_start": "2026-12-01", "period_end": "2026-12-07",
+                "staff_ids": [self.staff_id], "reviews": {self.staff_id: row["reviewDigest"]},
+            }
+            self.assertEqual(call("/api/staff-attendance/approve", mgr_tok, "POST", approval)[0], 200)
+            csv_code, csv_text = call(export, owner_tok)
             self.assertEqual(csv_code, 200)
             self.assertIn("Hourly Rate", csv_text)
-            self.assertIn("Estimated Gross Pay", csv_text)
-            self.assertIn("132.00", csv_text)  # 5.5h * $24.00 = $132.00
+            self.assertIn("132.00", csv_text)
+            self.assertFalse(call("/api/staff-attendance/ledger" + query, owner_tok)[1]["payrollHistory"][0]["outdated"])
+
+            edited, _ = call("/api/staff-attendance/correct", mgr_tok, "POST", {
+                "punch_id": row["days"][0]["punches"][0]["id"], "punch_date": "2026-12-01",
+                "clock_in": "10:00", "clock_out": "16:00", "notes": "Verified checkout",
+            })
+            self.assertEqual(edited, 200)
+            self.assertTrue(call("/api/staff-attendance/ledger" + query, owner_tok)[1]["payrollHistory"][0]["outdated"])
+            self.assertEqual(call(export, owner_tok)[0], 409)
+            self.assertEqual(call("/api/staff-attendance/approve", mgr_tok, "POST", approval)[0], 409)
         finally:
             server.shutdown()
             server.server_close()

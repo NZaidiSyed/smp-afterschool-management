@@ -21,6 +21,7 @@ def main():
         scope = f"local:{branch}"
 
         accounts = [
+            ("Attendance UAT Owner", "owner@attendance.uat", "principal_owner", "Administration", "9010"),
             ("Attendance UAT Manager", "manager@attendance.uat", "office_manager", "Administration", "9000"),
             ("Attendance UAT Alex", "alex@attendance.uat", "staff", "Math", "1111"),
             ("Attendance UAT Jamie", "jamie@attendance.uat", "staff", "Reading", "2222"),
@@ -44,7 +45,7 @@ def main():
                         subject,
                         pin,
                         app.hash_bcrypt(pin),
-                        "UatAttendance2026!",
+                        app.hash_bcrypt("UatAttendance2026!"),
                     ),
                 )
 
@@ -61,7 +62,7 @@ def main():
                 })
 
         today = date.today()
-        monday = today - timedelta(days=today.weekday())
+        monday = today - timedelta(days=today.weekday() + 7)
         week_str = monday.isoformat()
         row = store.week(week_str)
         alex = next(p for p in staff if p["name"] == "Attendance UAT Alex")
@@ -69,20 +70,19 @@ def main():
         taylor = next(p for p in staff if p["name"] == "Attendance UAT Taylor")
 
         if not row["revision"]:
-            shifts = []
-            for offset in range(7):
-                day_str = (monday + timedelta(days=offset)).isoformat()
-                if offset < 6:
-                    shifts.append({"staff_id": alex["id"], "day": day_str, "start": "15:00", "end": "19:00", "kind": "Teaching", "location": "Room 101"})
-                    shifts.append({"staff_id": jamie["id"], "day": day_str, "start": "15:00", "end": "18:30", "kind": "Teaching", "location": "Room 102"})
-                    shifts.append({"staff_id": taylor["id"], "day": day_str, "start": "14:30", "end": "18:00", "kind": "Reception", "location": "Front Desk"})
+            shifts = [
+                {"staff_id": alex["id"], "day": (monday + timedelta(days=1)).isoformat(), "start": "15:00", "end": "19:00", "kind": "Teaching", "location": "Room 101"},
+                {"staff_id": jamie["id"], "day": (monday + timedelta(days=2)).isoformat(), "start": "15:00", "end": "18:30", "kind": "Teaching", "location": "Room 102"},
+                {"staff_id": taylor["id"], "day": (monday + timedelta(days=2)).isoformat(), "start": "14:30", "end": "18:00", "kind": "Reception", "location": "Front Desk"},
+                {"staff_id": taylor["id"], "day": (monday + timedelta(days=3)).isoformat(), "start": "14:30", "end": "18:00", "kind": "Reception", "location": "Front Desk"},
+            ]
             store.save({"week_start": week_str, "revision": 0, "shifts": shifts})
             store.publish({"week_start": week_str, "revision": 1})
 
         existing_punches = conn.execute("SELECT COUNT(*) AS cnt FROM staff_shift_punches WHERE branch_id=?", (branch,)).fetchone()["cnt"]
         if not existing_punches:
-            yesterday = (today - timedelta(days=1)).isoformat()
-            two_days_ago = (today - timedelta(days=2)).isoformat()
+            yesterday = (monday + timedelta(days=2)).isoformat()
+            two_days_ago = (monday + timedelta(days=1)).isoformat()
             # Alex: clean verified punch 2 days ago
             conn.execute(
                 """
@@ -111,9 +111,12 @@ def main():
                 (branch, int(taylor["id"]), yesterday),
             )
 
+        conn.execute("UPDATE staff_members SET hourly_rate=24 WHERE email IN ('alex@attendance.uat', 'jamie@attendance.uat', 'taylor@attendance.uat') AND hourly_rate=0")
         conn.commit()
 
     print("Prepared Staff Check-In & Attendance UAT database (Production is untouched).")
+    print(f"Payroll review period: {week_str} through {(monday + timedelta(days=6)).isoformat()} (Last week)")
+    print("Owner login: owner@attendance.uat / UatAttendance2026!")
     print("Manager login: manager@attendance.uat / UatAttendance2026!")
     print("Staff PIN logins: Alex (PIN 1111) | Jamie (PIN 2222) | Taylor (PIN 3333)")
 

@@ -1409,7 +1409,7 @@ async function launchApp(u) {
   buildSidebar();
   renderConnectionBadge();
   const isStaffOnly = !isManager();
-  navigate(isStaffOnly ? 'schedule' : 'dashboard');
+  navigate('schedule');
   startClock();
   if (USE_API && !centreSession && CU?.must_change_pin) {
     setTimeout(() => openSelfProfileModal(true), 250);
@@ -1595,7 +1595,7 @@ function navigate(pg) {
     dashboard: 'Dashboard', schedule: isManager() ? 'Schedule Builder' : 'My Schedule',
     checkin: isManager() ? 'Time Clock & Kiosk' : 'Clock In / Out',
     attendance: 'My Attendance',
-    timesheets: 'Attendance & Timesheets',
+    timesheets: 'Attendance, Timesheets & Payroll',
     staff: 'Staff Management', requests: 'Time-Off Requests',
     swapboard: 'Shift Swap Board', documents: 'Document Vault',
     announcements: 'Staff Announcements', reports: 'Reports & Analytics', settings: 'Settings'
@@ -1611,7 +1611,7 @@ function navigate(pg) {
     staff: can('manage_staff') ? `<button class="btn btn-primary" onclick="showAddStaff()"><i class="ti ti-user-plus"></i>Add Staff</button>` : '',
     swapboard: '',
     documents: isManager() ? `<button class="btn btn-primary" onclick="showUploadDoc()"><i class="ti ti-upload"></i>Upload Document</button>` : '',
-    timesheets: isManager() ? `<button class="btn btn-gold" onclick="approveAllTimesheets()"><i class="ti ti-circle-check"></i>Approve All</button>` : '',
+    timesheets: isManager() ? `<button class="btn btn-gold" onclick="approveAllTimesheets()"><i class="ti ti-circle-check"></i>Approve Ready</button>` : '',
   };
   $('topbar-actions').innerHTML = topbarActions[pg] || '';
 
@@ -2746,6 +2746,7 @@ async function pgAttendance() {
                 <span class="badge badge-green">Worked: ${d.actualHours.toFixed(2)}h</span>
                 ${d.late ? '<span class="badge badge-gold">Late &gt;5m</span>' : ''}
                 ${d.openPunch ? '<span class="badge badge-red">Missed Clock-Out</span>' : ''}
+            ${d.missingPunch ? '<span class="badge badge-red">Missing punch</span>' : ''}
                 ${d.pendingReview ? '<span class="badge badge-gold">Pending GPS Review</span>' : ''}
               </div>
             </div>
@@ -2802,17 +2803,23 @@ async function pgTimesheets(deptFilter) {
 
   let rows = TS_LEDGER.summaries || [];
   if (TS_FILTER.dept) rows = rows.filter(r => r.department === TS_FILTER.dept);
-  if (TS_FILTER.status === 'attention') rows = rows.filter(r => (r.pendingReviewCount + r.missedPunchCount + r.lateCount) > 0);
+  if (TS_FILTER.status === 'attention') rows = rows.filter(r => r.reviewRequired || r.approvalStatus === 'changed' || r.lateCount > 0);
   else if (TS_FILTER.status === 'pending') rows = rows.filter(r => r.approvalStatus !== 'approved');
   else if (TS_FILTER.status === 'approved') rows = rows.filter(r => r.approvalStatus === 'approved');
 
-  const pendingApprovals = rows.filter(r => r.approvalStatus !== 'approved' && (r.actualHours > 0 || r.scheduledHours > 0)).length;
+  const pendingApprovals = rows.filter(r => r.approvalStatus !== 'approved' && r.hasActivity).length;
   const pendingGps = (TS_LEDGER.pendingReviews || []).length;
+  const periodRows = TS_LEDGER.summaries.filter(r => r.hasActivity);
+  const awaitingReview = periodRows.filter(r => r.reviewRequired).length;
+  const payrollBlock = !periodRows.length ? 'No timesheets for this period.'
+    : TS_LEDGER.periodEnd >= TS_LEDGER.today ? 'Payroll export opens after the period ends.'
+    : periodRows.some(r => r.approvalStatus !== 'approved')
+      ? 'Resolve exceptions and approve every timesheet to export payroll.' : '';
   const totalMissed = rows.reduce((a, r) => a + r.missedPunchCount, 0);
   const totalActual = rows.reduce((a, r) => a + r.actualHours, 0);
   const totalSched = rows.reduce((a, r) => a + r.scheduledHours, 0);
   const totalOt = rows.reduce((a, r) => a + r.overtimeHours, 0);
-  const showPayCols = isAdmin() && rows.some(r => (r.hourlyRate || 0) > 0 || (r.grossPay || 0) > 0);
+  const showPayCols = TS_LEDGER.canExportPayroll && rows.some(r => (r.hourlyRate || 0) > 0 || (r.grossPay || 0) > 0);
   const totalGrossPay = rows.reduce((a, r) => a + (r.grossPay || 0), 0);
 
   const attentionBanner = (pendingGps > 0 || totalMissed > 0 || pendingApprovals > 0) ? `
@@ -2827,6 +2834,15 @@ async function pgTimesheets(deptFilter) {
 
   $('content-area').innerHTML = `
     ${attentionBanner}
+    ${TS_LEDGER.canExportPayroll ? `<div class="card" style="margin-bottom:16px">
+      <strong>Payroll readiness</strong>
+      <p style="margin:6px 0 0" role="status">${payrollBlock || 'All timesheets are approved. Payroll is ready to export.'}</p>
+      ${TS_LEDGER.payrollHistory?.length ? `<details style="margin-top:10px">
+        <summary>Payroll export history</summary>
+        <ul>${TS_LEDGER.payrollHistory.map(run => `<li>${escHtml(run.createdAt)} · ${escHtml(run.actor || 'Administrator')}${run.outdated ? ' · Hours or pay inputs changed' : ''}</li>`).join('')}</ul>
+      </details>` : ''}
+      ${awaitingReview ? `<button class="btn btn-sm" style="margin-top:8px" onclick="TS_FILTER.status='attention'; pgTimesheets()">Review exceptions (${awaitingReview})</button>` : ''}
+    </div>` : ''}
     <div class="no-print" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:10px">
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <select class="fc" id="ts-preset" style="width:150px" onchange="changeTimesheetPreset(this.value)">
@@ -2853,7 +2869,7 @@ async function pgTimesheets(deptFilter) {
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn btn-sm" onclick="openPunchEditModal(null, null)"><i class="ti ti-plus"></i> Add Punch</button>
         <button class="btn btn-sm" onclick="exportTimesheetsCsv(false)"><i class="ti ti-file-spreadsheet"></i> Export CSV</button>
-        ${isAdmin() ? `<button class="btn btn-primary btn-sm" onclick="exportTimesheetsCsv(true)"><i class="ti ti-cash"></i> Export Payroll CSV</button>` : ''}
+        ${TS_LEDGER.canExportPayroll ? `<button class="btn btn-primary btn-sm" ${payrollBlock ? 'disabled' : ''} onclick="exportTimesheetsCsv(true)"><i class="ti ti-cash"></i> Export Payroll CSV</button>` : ''}
         <button class="btn btn-sm" onclick="window.print()"><i class="ti ti-printer"></i> Print</button>
       </div>
     </div>
@@ -2884,11 +2900,12 @@ async function pgTimesheets(deptFilter) {
           <tbody>
           ${rows.length === 0 ? `<tr><td colspan="${showPayCols ? 9 : 8}" style="text-align:center;padding:24px;color:var(--tx-3)">No staff records match the current filters.</td></tr>` :
           rows.map(r => {
-            const rowClass = r.approvalStatus === 'approved' ? 'ts-row-approved' : (r.pendingReviewCount + r.missedPunchCount) > 0 ? 'ts-row-pending' : '';
+            const rowClass = r.approvalStatus === 'approved' ? 'ts-row-approved' : r.reviewRequired ? 'ts-row-pending' : '';
             const varColor = r.varianceHours > 0.25 ? 'var(--green-dk)' : r.varianceHours < -0.25 ? 'var(--amber)' : 'var(--tx-2)';
             const flags = [
               r.pendingReviewCount > 0 ? `<span class="badge badge-gold">${r.pendingReviewCount} GPS review</span>` : '',
               r.missedPunchCount > 0 ? `<span class="badge badge-red">${r.missedPunchCount} missed/open</span>` : '',
+              r.reviewRequired && !r.pendingReviewCount && !r.missedPunchCount ? '<span class="badge badge-red">Open punch</span>' : '',
               r.lateCount > 0 ? `<span class="badge badge-amber" style="background:var(--amber-lt);color:var(--amber)">${r.lateCount} late</span>` : '',
             ].filter(Boolean).join(' ') || '<span style="color:var(--tx-3);font-size:11.5px">Clean</span>';
             return `<tr class="${rowClass}">
@@ -2904,7 +2921,7 @@ async function pgTimesheets(deptFilter) {
               <td style="text-align:center">${flags}</td>
               <td style="text-align:center">
                 <span class="badge ${r.approvalStatus === 'approved' ? 'badge-green' : (r.actualHours > 0 || r.scheduledHours > 0) ? 'badge-gold' : 'badge-gray'}">
-                  ${r.approvalStatus === 'approved' ? '<i class="ti ti-circle-check"></i> Approved' : (r.actualHours > 0 || r.scheduledHours > 0) ? 'Pending' : 'No Hours'}
+                  ${r.approvalStatus === 'approved' ? '<i class="ti ti-circle-check"></i> Approved' : r.approvalStatus === 'changed' ? 'Reapproval needed' : r.hasActivity ? 'Pending' : 'No activity'}
                 </span>
               </td>
               <td class="no-print" style="text-align:center">
@@ -2912,7 +2929,7 @@ async function pgTimesheets(deptFilter) {
                   <button class="btn btn-sm" onclick="openStaffAttendanceDetail('${escHtml(r.staffId)}')"><i class="ti ti-list-details"></i> Details</button>
                   ${r.approvalStatus === 'approved'
                     ? `<button class="btn btn-sm" onclick="unapproveTimesheet('${escHtml(r.staffId)}')"><i class="ti ti-arrow-back-up"></i> Undo</button>`
-                    : `<button class="btn btn-green btn-sm" onclick="approveTimesheet('${escHtml(r.staffId)}')"><i class="ti ti-check"></i> Approve</button>`}
+                    : `<button class="btn btn-green btn-sm" ${r.reviewRequired || !r.hasActivity ? 'disabled' : ''} onclick="approveTimesheet('${escHtml(r.staffId)}')"><i class="ti ti-check"></i> Approve</button>`}
                 </div>
               </td>
             </tr>`;
@@ -2929,7 +2946,9 @@ function openStaffAttendanceDetail(staffId) {
   const days = [...(r.days || [])].sort((a, b) => b.date.localeCompare(a.date));
   const body = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
-      <div><strong>${escHtml(r.staffName)}</strong> · ${escHtml(TS_LEDGER.periodStart)} to ${escHtml(TS_LEDGER.periodEnd)}</div>
+      <div><strong>${escHtml(r.staffName)}</strong> · ${escHtml(TS_LEDGER.periodStart)} to ${escHtml(TS_LEDGER.periodEnd)}
+        ${r.approvedBy ? `<div style="font-size:12px">${r.approvalStatus === 'approved' ? 'Approved' : 'Last approved'} by ${escHtml(r.approvedBy)} · ${escHtml(r.approvedAt.slice(0, 10))}</div>` : ''}
+      </div>
       <button class="btn btn-primary btn-sm" onclick="openPunchEditModal(null, '${escHtml(r.staffId)}')"><i class="ti ti-plus"></i> Add Missed Punch</button>
     </div>
     ${days.length === 0 ? '<div style="color:var(--tx-3);font-size:13px">No scheduled shifts or punches in this period.</div>' :
@@ -2942,14 +2961,23 @@ function openStaffAttendanceDetail(staffId) {
             <span class="badge badge-green">Actual ${d.actualHours.toFixed(2)}h</span>
             ${d.late ? '<span class="badge badge-gold">Late</span>' : ''}
             ${d.openPunch ? '<span class="badge badge-red">Missed Clock-Out</span>' : ''}
+            ${d.missingPunch ? '<span class="badge badge-red">Missing punch</span>' : ''}
           </div>
         </div>
         ${d.scheduledShifts.length ? `<div style="font-size:11.5px;color:var(--tx-2);margin-bottom:4px">Scheduled: ${d.scheduledShifts.map(s => `${escHtml(s.start)}–${escHtml(s.end)} ${escHtml(s.kind)}`).join(', ')}</div>` : ''}
-        ${d.punches.length ? d.punches.map(p => `
+        ${d.missingPunch ? `<div style="display:flex;gap:8px;margin:8px 0">
+          <button class="btn btn-sm" onclick="openPunchEditModal(null, '${escHtml(r.staffId)}', '${escHtml(d.date)}')">Add missing punch</button>
+          <button class="btn btn-sm" onclick="openStaffAbsence('${escHtml(r.staffId)}', '${escHtml(d.date)}')">Confirm absence</button>
+        </div>` : ''}
+        ${d.punches.length ? d.punches.map(p => p.source === 'confirmed_absence' ? `
+          <div style="margin:6px 0"><strong>Absence confirmed</strong> · ${escHtml(p.notes)} · ${escHtml(p.approvedBy)}
+            <button class="btn btn-sm" onclick="deleteStaffPunch('${escHtml(p.id)}')">Undo absence</button>
+          </div>` : `
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;background:var(--bg);border-radius:8px;margin-top:5px">
             <div style="font-size:12px">
               In: <strong>${escHtml(p.clockIn || '—')}</strong> · Out: <strong>${escHtml(p.clockOut || 'Open')}</strong> (${attFormatDuration(p.durationMinutes)})
               ${p.overrideReason ? `<div style="font-size:11px;color:var(--amber)">Reason: ${escHtml(p.overrideReason)}</div>` : ''}
+              ${p.approvedBy ? `<div style="font-size:11px">Reviewed by ${escHtml(p.approvedBy)}${p.notes ? ` · ${escHtml(p.notes)}` : ''}</div>` : ''}
             </div>
             <div style="display:flex;gap:5px;align-items:center">
               ${punchVerificationBadge(p)}
@@ -2961,7 +2989,33 @@ function openStaffAttendanceDetail(staffId) {
   openModal(`Attendance Details — ${escHtml(r.staffName)}`, body, '<button class="btn" onclick="closeModal()">Close</button>', 680);
 }
 
-function openPunchEditModal(punchId, staffId) {
+function openStaffAbsence(staffId, date) {
+  openModal('Confirm staff absence', `<p>No worked hours will be recorded for ${escHtml(date)}.</p>
+    <label class="fl" for="absence-reason">Reason</label>
+    <input class="fc" id="absence-reason" required>`,
+    `<button class="btn" onclick="closeModal()">Cancel</button>
+    <button class="btn btn-primary" onclick="saveStaffAbsence('${escHtml(staffId)}', '${escHtml(date)}')">Confirm absence</button>`, 480);
+}
+
+async function saveStaffAbsence(staffId, date) {
+  const notes = $('absence-reason').value.trim();
+  if (!notes) {
+    toast('Enter a reason for the absence.', 'warn');
+    return;
+  }
+  try {
+    await requestStaffAttendance('/correct', {
+      method: 'POST', body: { action: 'absence', staff_id: staffId, punch_date: date, notes },
+    });
+    closeModal();
+    await pgTimesheets();
+    toast('Absence recorded.', 'ok');
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
+function openPunchEditModal(punchId, staffId, date = null) {
   const ledger = TS_LEDGER || CHECKIN_LEDGER;
   const punch = punchId ? (ledger?.punches || []).find(p => String(p.id) === String(punchId)) : null;
   const staffList = USERS.filter(u => u.active !== false && (u.role === 'staff' || u.role === 'office_assistant'));
@@ -2976,7 +3030,7 @@ function openPunchEditModal(punchId, staffId) {
     </div>
     <div class="fg">
       <label class="fl">Date</label>
-      <input class="fc" type="date" id="pe-date" value="${escHtml(punch?.date || attIsoDate(new Date()))}">
+      <input class="fc" type="date" id="pe-date" value="${escHtml(punch?.date || date || attIsoDate(new Date()))}">
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
       <div class="fg"><label class="fl">Clock In (24h)</label><input class="fc" type="time" id="pe-in" value="${escHtml(punch?.clockInHHMM || '15:00')}"></div>
@@ -3000,8 +3054,8 @@ async function saveStaffPunchEdit() {
   const clockIn = ($('pe-in')?.value || '').trim();
   const clockOut = ($('pe-out')?.value || '').trim();
   const notes = ($('pe-notes')?.value || '').trim();
-  if (!punchDate || !clockIn) {
-    toast('Date and Clock In time are required.', 'warn');
+  if (!punchDate || !clockIn || !notes) {
+    toast('Date, clock-in time, and an audit reason are required.', 'warn');
     return;
   }
   try {
@@ -3035,7 +3089,7 @@ async function approveTimesheet(uid) {
   try {
     await requestStaffAttendance('/approve', {
       method: 'POST',
-      body: { period_start: TS_FILTER.start, period_end: TS_FILTER.end, staff_ids: [String(uid)], status: 'approved' },
+      body: { period_start: TS_FILTER.start, period_end: TS_FILTER.end, staff_ids: [String(uid)], status: 'approved', reviews: timesheetReviews([uid]) },
     });
     toast('Timesheet approved and saved!', 'ok');
     await pgTimesheets();
@@ -3057,18 +3111,24 @@ async function unapproveTimesheet(uid) {
   }
 }
 
+function timesheetReviews(ids) {
+  return Object.fromEntries((TS_LEDGER?.summaries || [])
+    .filter(row => ids.includes(row.staffId))
+    .map(row => [row.staffId, row.reviewDigest]));
+}
+
 async function approveAllTimesheets() {
   const ids = (TS_LEDGER?.summaries || [])
-    .filter(r => r.approvalStatus !== 'approved' && (r.actualHours > 0 || r.scheduledHours > 0))
+    .filter(r => r.approvalStatus !== 'approved' && r.hasActivity && !r.reviewRequired)
     .map(r => String(r.staffId));
   if (!ids.length) {
-    toast('All active timesheets for this period are already approved.', 'info');
+    toast('No additional timesheets are ready for approval.', 'info');
     return;
   }
   try {
     const res = await requestStaffAttendance('/approve', {
       method: 'POST',
-      body: { period_start: TS_FILTER.start, period_end: TS_FILTER.end, staff_ids: ids, status: 'approved' },
+      body: { period_start: TS_FILTER.start, period_end: TS_FILTER.end, staff_ids: ids, status: 'approved', reviews: timesheetReviews(ids) },
     });
     toast(`${res.updated} timesheet${res.updated !== 1 ? 's' : ''} approved!`, 'ok');
     await pgTimesheets();
@@ -3091,6 +3151,7 @@ async function exportTimesheetsCsv(includePay = false) {
     link.remove();
     URL.revokeObjectURL(url);
     toast('CSV exported!', 'ok');
+    if (includePay) await pgTimesheets();
   } catch (e) {
     toast(e.message || 'CSV export failed.', 'err');
   }
@@ -3313,7 +3374,7 @@ function pgStaff() {
             <span style="font-size:22px">⚠️</span>
             <div>
               <div style="font-weight:700;color:#9a2215;font-size:13.5px">Duplicate Staff Names Detected!</div>
-              <div style="font-size:12px;color:var(--tx-2);margin-top:2px">We detected duplicate active profiles for: <strong>${Array.from(new Set(duplicates.map(d=>d.name))).join(', ')}</strong>. This can cause login and punch reporting issues.</div>
+              <div style="font-size:12px;color:var(--tx-2);margin-top:2px">We detected duplicate active profiles for: <strong>${Array.from(new Set(duplicates.map(d=>escHtml(d.name)))).join(', ')}</strong>. This can cause login and punch reporting issues.</div>
             </div>
           </div>
           <button class="btn btn-red btn-sm" onclick="showDuplicateCleanup()"><i class="ti ti-trash"></i> Resolve Duplicates</button>
@@ -3323,6 +3384,11 @@ function pgStaff() {
 
   $('content-area').innerHTML = `
     ${duplicateBanner}
+    <div class="no-print" style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">
+      <button class="btn" onclick="navigate('schedule')">Schedule Builder</button>
+      <button class="btn" onclick="navigate('checkin')">Time Clock &amp; Kiosk</button>
+      <button class="btn" onclick="navigate('timesheets')">Timesheets &amp; Payroll</button>
+    </div>
     <div style="display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap">
       <input class="fc" id="staff-search" style="max-width:260px;flex:1" placeholder="Search by name, role, department…" oninput="filterStaff(this.value, $('staff-role-filter').value, $('staff-dept-filter').value)">
       <select class="fc" id="staff-role-filter" style="width:160px" onchange="filterStaff($('staff-search').value, this.value, $('staff-dept-filter').value)">
@@ -3362,14 +3428,14 @@ function renderStaffTable(list) {
     const targetIsAdmin = u.role === 'principal_owner' || u.role === 'administrator';
     const canDelete = !u.active && canManage && (isAdmin() || !targetIsAdmin);
     const needsSetup = u.email && u.email.toLowerCase().endsWith('@pending.local');
-    const pinDisplay = u.pin && u.pin !== '****' ? u.pin : (u.has_pin ? '••••' : '—');
+    const pinDisplay = u.has_pin || u.pin ? 'Configured' : 'Not set';
     return `<tr style="opacity:${u.active?1:.55}">
-    <td class="cell-header"><div style="display:flex;align-items:center;gap:10px">${mkAv(u,32)}<div><div style="font-weight:600">${u.name}</div><div style="font-size:11px;color:var(--tx-3)">${u.email}${needsSetup ? ' <span class="badge badge-amber" style="font-size:9.5px;padding:1px 6px">Needs setup</span>' : ''}</div></div></div></td>
+    <td class="cell-header"><div style="display:flex;align-items:center;gap:10px">${mkAv(u,32)}<div><div style="font-weight:600">${escHtml(u.name)}</div><div style="font-size:11px;color:var(--tx-3)">${escHtml(u.email)}${needsSetup ? ' <span class="badge badge-amber" style="font-size:9.5px;padding:1px 6px">Needs setup</span>' : ''}</div></div></div></td>
     <td data-label="Role">${roleBadge(u.role)}</td>
-    <td data-label="Department"><div style="display:flex;align-items:center;gap:6px">${deptDot(u.dept)}<span>${u.dept}</span></div></td>
-    <td data-label="Position" style="font-size:12.5px;color:var(--tx-2)">${u.pos}</td>
+    <td data-label="Department"><div style="display:flex;align-items:center;gap:6px">${deptDot(u.dept)}<span>${escHtml(u.dept)}</span></div></td>
+    <td data-label="Position" style="font-size:12.5px;color:var(--tx-2)">${escHtml(u.pos)}</td>
     <td data-label="PIN Code"><code style="background:var(--bg);padding:2px 8px;border-radius:5px;font-size:12px;border:1px solid var(--bdr)" title="${u.has_pin ? 'PIN configured (click Edit to change)' : 'No PIN set'}">${pinDisplay}</code></td>
-    <td data-label="Phone" style="font-size:12px;color:var(--tx-2);white-space:nowrap">${u.phone || '—'}</td>
+    <td data-label="Phone" style="font-size:12px;color:var(--tx-2);white-space:nowrap">${escHtml(u.phone || '—')}</td>
     <td data-label="Status"><span class="badge ${u.active?'badge-green':'badge-gray'}">${u.active?'Active':'Inactive'}</span></td>
     ${canManage?`<td data-label="Actions" style="white-space:nowrap"><div style="display:flex;gap:5px;flex-wrap:wrap"><button class="btn btn-sm" onclick="editStaff('${u.id}')" title="Edit staff details, email &amp; PIN"><i class="ti ti-edit"></i> Edit</button><button class="btn btn-sm ${u.active?'btn-red':'btn-green'}" onclick="toggleStaff('${u.id}')">${u.active?'Deactivate':'Activate'}</button>${canDelete?`<button class="btn btn-sm btn-red" onclick="confirmDeleteStaff('${u.id}')" title="Permanently delete this inactive employee"><i class="ti ti-trash"></i> Delete</button>`:''}</div></td>`:''}
   </tr>`;
