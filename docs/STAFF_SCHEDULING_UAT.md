@@ -61,6 +61,13 @@ A source schedule for the current week is seeded with Alex and Jamie teaching Tu
 - Unknown availability gives a warning that must be accepted before publication. Unavailable hours, approved leave and overlapping shifts block publication.
 - A staff availability change creates an in-app notification for linked manager accounts. It does not silently change published shifts.
 
+## Notifications and read confirmations
+
+1. Sign in as Alex, open **Notifications → New message**, and select Jamie. Send a short test message. Select **All** in a second message and verify the displayed recipient count covers the other active operations accounts in this branch.
+2. Sign in as Taylor. Verify the branch message appears and the Jamie-only message is absent.
+3. Sign in as Jamie and click **Confirm read** on the direct message. Verify its status changes.
+4. Sign in as the manager. Open **Read confirmations** and verify Jamie is confirmed with a timestamp. Unconfirmed recipients should show **Pending**. Schedule publication acknowledgements continue to appear in the same inbox.
+
 ## 3. Shift covers and swaps
 
 - Publish the copied week, then sign in as Alex. In Shift swaps request cover of Alex's Tuesday shift by **Taylor**, who has no conflicting shift. Provide a reason.

@@ -103,6 +103,13 @@ def ensure_schema(conn, pg=False):
             created_at TEXT NOT NULL, read_at TEXT, acknowledged_at TEXT,
             UNIQUE(scope,staff_id,event_key))''',
         'CREATE INDEX IF NOT EXISTS scheduler_inbox ON scheduler_notifications(scope,staff_id,created_at)',
+        'CREATE INDEX IF NOT EXISTS scheduler_notification_event ON scheduler_notifications(scope,event_key)',
+        """CREATE TABLE IF NOT EXISTS scheduler_messages (
+            scope TEXT NOT NULL, id TEXT NOT NULL, sender_id TEXT NOT NULL,
+            sender_name TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+            recipients_json TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY(scope,id))""",
+        'CREATE INDEX IF NOT EXISTS scheduler_messages_recent ON scheduler_messages(scope,created_at)',
         '''CREATE TABLE IF NOT EXISTS scheduler_audit (
             id TEXT PRIMARY KEY, scope TEXT NOT NULL, action TEXT NOT NULL, actor TEXT NOT NULL,
             details_json TEXT NOT NULL, created_at TEXT NOT NULL)''',
@@ -115,7 +122,7 @@ def ensure_schema(conn, pg=False):
         conn.execute('ALTER TABLE scheduler_availability ADD COLUMN effective_to TEXT')
     if pg:
         roles={r['rolname'] for r in conn.execute("SELECT rolname FROM pg_roles WHERE rolname IN ('anon','authenticated')").fetchall()}
-        for table in ('scheduler_locks','scheduler_weeks','scheduler_availability','scheduler_availability_days','scheduler_availability_freezes','scheduler_swaps','scheduler_notifications','scheduler_audit'):
+        for table in ('scheduler_locks','scheduler_weeks','scheduler_availability','scheduler_availability_days','scheduler_availability_freezes','scheduler_swaps','scheduler_notifications','scheduler_messages','scheduler_audit'):
             conn.execute(f'ALTER TABLE {table} ENABLE ROW LEVEL SECURITY')
             conn.execute(f'REVOKE ALL ON TABLE {table} FROM PUBLIC')
             for role in sorted(roles):
@@ -123,12 +130,13 @@ def ensure_schema(conn, pg=False):
 
 
 class Scheduler:
-    def __init__(self, conn, scope, staff, actor, staff_id=None, manager=False, pg=False, leave=None, now=None, legacy_loader=None, can_freeze=False):
+    def __init__(self, conn, scope, staff, actor, staff_id=None, manager=False, pg=False, leave=None, now=None, legacy_loader=None, can_freeze=False, inbox_id=None):
         self.conn,self.scope,self.pg=conn,scope,pg
         self.actor,self.staff_id,self.manager=actor,str(staff_id) if staff_id is not None else None,manager
         self.staff={str(s['id']):s for s in staff if s.get('active',True)}
         self.legacy_loader=legacy_loader
         self.can_freeze=can_freeze
+        self.inbox_id=inbox_id or self.staff_id
         self.leave=leave or []
         self.now=(now or datetime.now(timezone.utc)).isoformat()
         self.q('INSERT INTO scheduler_locks VALUES (?) ON CONFLICT(scope) DO NOTHING',(scope,))
@@ -508,8 +516,76 @@ class Scheduler:
         self.audit('swap_'+state,{'id':request['id'],'reason':reason})
         return {'ok':True,'status':state}
 
+    def message_receipts(self, page=0):
+        if not self.manager:
+            raise SchedulingDenied('Only school managers can view message confirmations.')
+        limit = 25
+        offset = page * limit
+        messages = self.q(
+            """SELECT id,sender_name,title,recipients_json,created_at FROM scheduler_messages
+               WHERE scope=? ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?""", (self.scope, limit + 1, offset)
+        ).fetchall()
+        rows = self.q(
+            """SELECT n.event_key,n.staff_id,n.read_at
+               FROM (SELECT id FROM scheduler_messages WHERE scope=? ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?) m
+               JOIN scheduler_notifications n ON n.scope=? AND n.event_key='message:' || m.id""",
+            (self.scope, limit, offset, self.scope),
+        ).fetchall()
+        reads = {(row['event_key'], row['staff_id']): row['read_at'] for row in rows}
+        return [
+            {'id': row['id'], 'title': row['title'], 'sender_name': row['sender_name'], 'created_at': row['created_at'],
+             'recipients': [{'name': name, 'read_at': reads.get(('message:' + row['id'], sid))}
+                            for sid, name in json.loads(row['recipients_json']).items()]}
+            for row in messages[:limit]
+        ], len(messages) > limit
+
+    def send_message(self, payload, directory, sender_name):
+        if not self.inbox_id:
+            raise SchedulingDenied('An active school operations account is required.')
+        try:
+            message_id = str(uuid.UUID(str(payload.get('request_id'))))
+        except ValueError:
+            raise SchedulingError('A valid message request ID is required.')
+        title, body = payload.get('title'), payload.get('body')
+        if not isinstance(title, str) or not isinstance(body, str):
+            raise SchedulingError('Enter a subject and message.')
+        title, body = title.strip(), body.strip()
+        if not 1 <= len(title) <= 120 or not 1 <= len(body) <= 4000:
+            raise SchedulingError('Enter a subject up to 120 characters and a message up to 4,000 characters.')
+
+        selection = payload.get('recipients')
+        if selection == 'all':
+            ids = list(directory)
+        elif isinstance(selection, list) and all(isinstance(sid, str) for sid in selection):
+            ids = list(dict.fromkeys(selection))
+        else:
+            raise SchedulingError('Choose All or select at least one colleague.')
+
+        existing = self.q(
+            'SELECT sender_id,title,body,recipients_json FROM scheduler_messages WHERE scope=? AND id=?',
+            (self.scope, message_id),
+        ).fetchone()
+        if existing:
+            previous = json.loads(existing['recipients_json'])
+            if (existing['sender_id'] != self.inbox_id or existing['title'] != title or existing['body'] != body
+                    or (selection != 'all' and set(previous) != set(ids))):
+                raise SchedulingConflict('This message request was already used.')
+            return {'ok': True, 'sent': len(previous)}
+
+        if not ids or any(sid not in directory or sid == self.inbox_id for sid in ids):
+            raise SchedulingError('Choose active colleagues from this branch.')
+        recipients = {sid: directory[sid] for sid in ids}
+        self.q("""INSERT INTO scheduler_messages
+            (scope,id,sender_id,sender_name,title,body,recipients_json,created_at) VALUES (?,?,?,?,?,?,?,?)""",
+            (self.scope, message_id, self.inbox_id, sender_name, title, body, compact(recipients), self.now))
+        day = date.fromisoformat(self.now[:10])
+        week = (day - timedelta(days=day.weekday())).isoformat()
+        for sid in recipients:
+            self.notify(sid, 'message:' + message_id, title, body, week)
+        return {'ok': True, 'sent': len(recipients)}
+
     def inbox_action(self, payload):
-        row=self.q('SELECT * FROM scheduler_notifications WHERE scope=? AND id=? AND staff_id=?',(self.scope,str(payload.get('id','')),self.staff_id or '')).fetchone()
+        row=self.q('SELECT * FROM scheduler_notifications WHERE scope=? AND id=? AND staff_id=?',(self.scope,str(payload.get('id','')),self.inbox_id or '')).fetchone()
         if not row:
             raise SchedulingDenied('Only the recipient can read or acknowledge this notification')
         if payload.get('action') not in ('read','acknowledge'):
@@ -527,7 +603,13 @@ class Scheduler:
         published=json.loads(row['published_json']);draft=json.loads(row['draft_json'])
         shifts = draft if self.manager else self.shared_shifts(published)
         team = [{k:s[k] for k in ('id','staff_id','day','start','end','kind')} for s in published]
-        inbox=[dict(r) for r in self.q('SELECT * FROM scheduler_notifications WHERE scope=? AND staff_id=? ORDER BY created_at DESC LIMIT 100',(self.scope,self.staff_id or '')).fetchall()]
+        inbox = [dict(r) for r in self.q(
+            """SELECT n.*, m.sender_name FROM scheduler_notifications n
+               LEFT JOIN scheduler_messages m ON m.scope=n.scope AND n.event_key='message:' || m.id
+               WHERE n.scope=? AND n.staff_id=?
+               ORDER BY CASE WHEN n.read_at IS NULL THEN 0 ELSE 1 END,n.created_at DESC,n.id DESC LIMIT 100""",
+            (self.scope, self.inbox_id or ''),
+        ).fetchall()]
         swaps=[r for r in self.swap_rows() if self.manager or self.staff_id in (r['owner_id'],r['target_id'])]
         availability = [
             {k: r[k] for k in ('staff_id', 'effective_from', 'effective_to', 'revision', 'windows_json')}

@@ -1,6 +1,7 @@
 """Four priority scheduling workflows with role, revision and branch protection."""
 import sqlite3
 import unittest
+from uuid import uuid4
 from datetime import datetime,timezone
 from staff_scheduling import Scheduler,SchedulingError,SchedulingConflict,SchedulingDenied,ensure_schema
 
@@ -124,6 +125,34 @@ class SchedulingTests(unittest.TestCase):
         staff.availability({'effective_from': '2026-12-01', 'revision': 0, 'windows': {}})
         admin.freeze_availability({**freeze, 'frozen': False})
         self.assertEqual(staff.save_availability_days(days)['days_saved'], 1)
+
+    def test_school_messages_are_private_and_confirmations_are_recipient_only(self):
+        alice = self.as_user('a', False)
+        jamie = self.as_user('b', False)
+        taylor = self.as_user('c', False)
+        payload = {'request_id': str(uuid4()), 'title': 'Room change', 'body': 'Meeting in Room 2',
+                   'recipients': ['b']}
+        directory = {'b': 'Jamie', 'c': 'Taylor'}
+        self.assertEqual(alice.send_message(payload, directory, 'Alex')['sent'], 1)
+        self.assertEqual(alice.send_message(payload, directory, 'Alex')['sent'], 1)
+        self.assertEqual(taylor.snapshot(WEEK)['inbox'], [])
+        self.assertEqual(self.as_user('b', False, scope='other').snapshot(WEEK)['inbox'], [])
+        with self.assertRaises(SchedulingDenied):
+            taylor.message_receipts()
+        received, = jamie.snapshot(WEEK)['inbox']
+        self.assertEqual(received['sender_name'], 'Alex')
+        with self.assertRaises(SchedulingDenied):
+            taylor.inbox_action({'id': received['id'], 'action': 'read'})
+        receipt, = self.store.message_receipts()[0]
+        self.assertEqual(receipt['recipients'], [{'name': 'Jamie', 'read_at': None}])
+        self.assertNotIn('body', receipt)
+        jamie.inbox_action({'id': received['id'], 'action': 'read'})
+        self.assertEqual(self.store.message_receipts()[0][0]['recipients'][0]['read_at'], jamie.now)
+        with self.assertRaises(SchedulingError):
+            alice.send_message({**payload, 'request_id': str(uuid4()), 'recipients': ['outside']}, directory, 'Alex')
+        count = alice.send_message({**payload, 'request_id': str(uuid4()), 'recipients': 'all'}, directory, 'Alex')['sent']
+        self.assertEqual(count, 2)
+        self.assertEqual(len(taylor.snapshot(WEEK)['inbox']), 1)
 
     def test_staff_cannot_save_publish_or_copy(self):
         staff=self.as_user('a',False)

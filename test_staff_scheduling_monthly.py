@@ -258,6 +258,32 @@ class MonthlySchedulingHttpTests(unittest.TestCase):
                 })
                 self.assertEqual(write_code, 403)
 
+            with contextlib.closing(app.db()) as conn, conn:
+                app.ensure_access_tables(conn)
+                conn.execute("INSERT INTO users (email,display_name,role) VALUES ('assistant@m.edu','School Office','Office Assistant')")
+            status, _, listing = call("/api/scheduling/messages", staff_tok)
+            self.assertEqual(status, 200, listing)
+            listing = json.loads(listing)
+            self.assertEqual(listing["receipts"], [])
+            assistant = next(person for person in listing["recipients"] if person["name"] == "School Office")
+            from uuid import uuid4
+            self.assertEqual(call("/api/scheduling/messages", staff_tok, "POST", {
+                "request_id": str(uuid4()), "title": "Room changes", "body": "See the weekly schedule",
+                "recipients": [assistant["id"]],
+            })[0], 200)
+            with patch.object(app.Handler, "require_auth", authenticate_office_assistant), patch.object(app, "SUPABASE_REQUIRE_AUTH", True):
+                code, _, payload = call("/api/scheduling?week_start=2026-12-07", "test-centre-token")
+                self.assertEqual(code, 200)
+                message, = json.loads(payload)["inbox"]
+                self.assertEqual(message["title"], "Room changes")
+                self.assertEqual(call("/api/scheduling/inbox", "test-centre-token", "POST", {
+                    "id": message["id"], "action": "read",
+                })[0], 200)
+            code, _, payload = call("/api/scheduling/messages", mgr_tok)
+            self.assertEqual(code, 200)
+            receipt, = json.loads(payload)["receipts"]
+            self.assertIsNotNone(receipt["recipients"][0]["read_at"])
+
             # staffbase snapshot endpoint must succeed with published scheduler_weeks on SQLite
             snap_code, _, snap_body = call("/api/staffbase/data", staff_tok)
             self.assertEqual(snap_code, 200, snap_body)

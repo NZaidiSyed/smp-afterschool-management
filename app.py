@@ -15,7 +15,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse, urlunparse, parse_qs
 from urllib.request import Request, urlopen
-from uuid import UUID
+from uuid import UUID, NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 from attendance import Attendance, ensure_schema as ensure_attendance_schema
@@ -5383,16 +5383,47 @@ class Handler(SimpleHTTPRequestHandler):
                     actor = self.actor_email()
                     matching = next((r for r in staff if str(r["email"] or "").lower() == actor.lower() and r["active"]), None)
                     actor_id = matching["id"] if matching else None
+                access = getattr(self, "auth_access", None) or {}
+                inbox_id = actor_id or f"account:{uuid5(NAMESPACE_URL, actor.strip().casefold())}"
+                sender_name = selected["name"] if selected else access.get("display_name") or actor
                 if not PG_MODE:
                     conn.execute("BEGIN IMMEDIATE")
                 store = Scheduler(conn, f"{org or 'local'}:{branch}", staff, actor, staff_id=actor_id,
-                                  manager=manager, can_freeze=can_freeze, pg=PG_MODE, leave=[{k: str(r[k]) for k in ('staff_id','start_date','end_date')} for r in leave],
+                                  manager=manager, can_freeze=can_freeze, inbox_id=inbox_id, pg=PG_MODE, leave=[{k: str(r[k]) for k in ('staff_id','start_date','end_date')} for r in leave],
                                   legacy_loader=lambda week: scheduler_legacy_draft(conn, week))
                 qs = parse_qs(parsed.query)
                 if not write and parsed.path == "/api/scheduling":
                     week = qs.get("week_start", [None])[0]
                     result = store.snapshot(week)
                     result["uat"] = os.environ.get("SMP_SCHEDULING_UAT") == "1"
+                elif parsed.path == "/api/scheduling/messages":
+                    directory = {r["id"]: r["name"] for r in staff if r["active"]}
+                    active_staff_emails = {str(r["email"] or "").strip().casefold() for r in staff if r["active"]}
+                    if PG_MODE:
+                        accounts = conn.execute(
+                            "SELECT email, display_name FROM public.app_users WHERE organization_id=%s AND active", (org,)
+                        ).fetchall()
+                    else:
+                        ensure_access_tables(conn)
+                        accounts = conn.execute("SELECT email, display_name FROM users WHERE active=1").fetchall()
+                    for member in accounts:
+                        email = str(member["email"]).strip().casefold()
+                        if email and email not in active_staff_emails:
+                            directory[f"account:{uuid5(NAMESPACE_URL, email)}"] = member["display_name"] or member["email"]
+                    directory.pop(inbox_id, None)
+                    if write:
+                        result = store.send_message(payload, directory, sender_name)
+                    else:
+                        page = int(qs.get("page", ["0"])[0])
+                        if not 0 <= page <= 100000:
+                            raise SchedulingError("Choose a valid confirmation page.")
+                        receipts, more = store.message_receipts(page) if manager else ([], False)
+                        result = {
+                            "ok": True,
+                            "recipients": [{"id": sid, "name": name} for sid, name in
+                                           sorted(directory.items(), key=lambda item: (item[1].casefold(), item[0]))],
+                            "receipts": receipts, "more_receipts": more,
+                        }
                 elif not write and parsed.path == "/api/scheduling/availability/month":
                     result = store.availability_month(qs.get("month", [None])[0])
                 elif not write and parsed.path == "/api/scheduling/month":
