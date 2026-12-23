@@ -1,3 +1,4 @@
+const centreStorage = window.organizationTrial?.storage || window.localStorage;
 const DEFAULT_RECON_RULES = ["student_name", "parent_name", "payment_amount", "payment_date", "payment_method"];
 const RECON_SESSION_KEY = "smp.reconciliation.pending.v1";
 const RECON_SESSION_TTL_MS = 30 * 60 * 1000;
@@ -73,10 +74,10 @@ const qs = (selector, root = document) => root.querySelector(selector);
 
 function saveReconciliationSession() {
   if (!state.reconciliationPreview?.length) {
-    localStorage.removeItem(RECON_SESSION_KEY);
+    centreStorage.removeItem(RECON_SESSION_KEY);
     return;
   }
-  localStorage.setItem(RECON_SESSION_KEY, JSON.stringify({
+  centreStorage.setItem(RECON_SESSION_KEY, JSON.stringify({
     saved_at: Date.now(),
     file_name: state.reconciliationFileName,
     payment_method: state.reconciliationPaymentMethod,
@@ -89,10 +90,10 @@ function saveReconciliationSession() {
 
 function restoreReconciliationSession() {
   try {
-    const saved = JSON.parse(localStorage.getItem(RECON_SESSION_KEY) || "null");
+    const saved = JSON.parse(centreStorage.getItem(RECON_SESSION_KEY) || "null");
     if (!saved?.rows?.length) return;
     if (Date.now() - Number(saved.saved_at || 0) > RECON_SESSION_TTL_MS) {
-      localStorage.removeItem(RECON_SESSION_KEY);
+      centreStorage.removeItem(RECON_SESSION_KEY);
       return;
     }
     state.reconciliationFileName = saved.file_name || state.reconciliationFileName;
@@ -102,7 +103,7 @@ function restoreReconciliationSession() {
     state.reconciliationSummary = saved.summary || state.reconciliationSummary;
     state.reconciliationPreview = saved.rows || [];
   } catch {
-    localStorage.removeItem(RECON_SESSION_KEY);
+    centreStorage.removeItem(RECON_SESSION_KEY);
   }
 }
 
@@ -110,7 +111,7 @@ function clearReconciliationSession() {
   state.reconciliationPreview = [];
   state.reconciliationSummary = null;
   state.reconciliationSkippedZeroRows = 0;
-  localStorage.removeItem(RECON_SESSION_KEY);
+  centreStorage.removeItem(RECON_SESSION_KEY);
 }
 
 function toast(message) {
@@ -124,8 +125,8 @@ async function api(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
   if (authSession?.access_token) headers.Authorization = `Bearer ${authSession.access_token}`;
   const res = await fetch(path, {
-    headers,
     ...options,
+    headers: {...headers, ...window.organizationTrial?.headers()},
   });
   const text = await res.text();
   let data;
@@ -142,12 +143,19 @@ async function initAuth() {
   if (window.location.protocol === "file:") {
     throw new Error("Start the SMP server, then open http://127.0.0.1:8771 in your browser.");
   }
-  const res = await fetch("/api/config", { headers: { "Content-Type": "application/json" } });
+  const res = await fetch("/api/config", { headers: {
+    "Content-Type": "application/json",
+    ...(window.organizationTrial ? {"X-UAT-Profile": window.organizationTrial.profile} : {})
+  } });
   const text = await res.text();
   try {
     appConfig = text ? JSON.parse(text) : {};
   } catch (_error) {
     throw new Error("Server configuration could not be loaded. Please restart the SMP server.");
+  }
+  if (window.organizationTrial) {
+    window.organizationTrial.setup(appConfig);
+    activeAdminArea = "student";
   }
   if (!appConfig.auth_required) {
     renderAuthState();
@@ -449,7 +457,7 @@ async function load() {
           end: sc.end_time,
         })),
       }));
-    localStorage.setItem('smp_el_cache', JSON.stringify(elCache));
+    centreStorage.setItem('smp_el_cache', JSON.stringify(elCache));
   } catch(e) {}
   if (!state.activeSettingsSubTab) {
     state.activeSettingsSubTab = 'centre';
@@ -464,19 +472,19 @@ async function load() {
 
   // Bootstrap state.staff from staffbase localStorage data so the staff views
   // in index.html reflect real data even before the iframe fires any messages.
-  // Server data (if present) takes priority over localStorage.
+  // Server data (if present) takes priority over centreStorage.
   if (!state.staff) state.staff = { members: [], schedules: [], punches: [], weekdays: [] };
   try {
-    const sbUsers = JSON.parse(localStorage.getItem('sb_users') || 'null');
+    const sbUsers = JSON.parse(centreStorage.getItem('sb_users') || 'null');
     if (sbUsers && !state.staff.members?.length) {
       state.staff.members = sbUsersToStaffMembers(sbUsers);
     }
-    const sbSchedule = JSON.parse(localStorage.getItem('sb_schedule') || 'null');
+    const sbSchedule = JSON.parse(centreStorage.getItem('sb_schedule') || 'null');
     if (sbSchedule && !state.staff.schedules?.length) {
       state.staff.schedules = sbScheduleToStaffSchedules(sbSchedule);
       if (sbSchedule.openDays?.length) state.staff.weekdays = sbSchedule.openDays;
     }
-    const sbClock = JSON.parse(localStorage.getItem('sb_clock_data') || 'null');
+    const sbClock = JSON.parse(centreStorage.getItem('sb_clock_data') || 'null');
     if (sbClock) {
       state.staff.punches = sbClockToStaffPunches(sbClock);
     }
@@ -736,7 +744,7 @@ function saveTeacherAssignmentsToLocalStorage() {
         studentName: entry.student_name,
       })));
   });
-  localStorage.setItem("smp_roster_teacher_assignments", JSON.stringify(results));
+  centreStorage.setItem("smp_roster_teacher_assignments", JSON.stringify(results));
 }
 
 function presenceTeacherAssignments(tableEntries, slots) {
@@ -2103,10 +2111,10 @@ function renderBillingAndAccess() {
 // Each entry: { id, userId, userEmail, userName, originalRole, delegatedRole, delegatedBy, delegatedAt, active }
 
 function getDelegations() {
-  try { return JSON.parse(localStorage.getItem('sb_delegations') || '[]'); } catch { return []; }
+  try { return JSON.parse(centreStorage.getItem('sb_delegations') || '[]'); } catch { return []; }
 }
 function saveDelegations(list) {
-  localStorage.setItem('sb_delegations', JSON.stringify(list));
+  centreStorage.setItem('sb_delegations', JSON.stringify(list));
 }
 
 function isMasterAdmin() {
@@ -4550,7 +4558,7 @@ window.addEventListener("message", (event) => {
 })().catch((error) => toast(error.message));
 
 // Register Service Worker for PWA
-if ('serviceWorker' in navigator) {
+if (!window.organizationTrial && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js')
       .then(reg => {

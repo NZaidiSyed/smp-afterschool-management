@@ -2,6 +2,7 @@ import json
 import re
 import shutil
 import sqlite3
+from contextvars import ContextVar
 import sys
 import zipfile
 import csv
@@ -802,12 +803,15 @@ def ensure_meta_defaults():
         conn.commit()
 
 
+request_database = ContextVar("request_database", default=None)
+
+
 def db():
     if PG_MODE:
         if psycopg is None:
             raise RuntimeError("psycopg is required when DATABASE_URL/SUPABASE_DB_URL is configured")
         return psycopg.connect(DATABASE_URL, row_factory=dict_row)
-    conn = sqlite3.connect(DB)
+    conn = sqlite3.connect(request_database.get() or DB)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
