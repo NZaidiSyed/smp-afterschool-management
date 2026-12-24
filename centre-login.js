@@ -20,3 +20,20 @@ form.addEventListener("submit", async event => {
     button.disabled = false;
   }
 });
+document.querySelector("#activate").addEventListener("submit",async event=>{
+  event.preventDefault();
+  const panel=event.currentTarget;
+  const output=panel.querySelector('[role="status"]');
+  const submit=panel.querySelector("button");
+  submit.disabled=true;
+  try {
+    const response=await fetch("/api/activate",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(Object.fromEntries(new FormData(panel)))});
+    output.textContent=response.ok?"Password set. Sign in above.":"Check your code or request a new one.";
+  } catch {
+    output.textContent="Could not reach your centre. Please try again.";
+  } finally {
+    submit.disabled=false;
+    panel.reset();
+  }
+});

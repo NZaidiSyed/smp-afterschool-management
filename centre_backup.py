@@ -24,7 +24,7 @@ def manifest(c, code):
     versions = c.execute("SELECT name,checksum FROM schema_versions ORDER BY name").fetchall()
     tables = {table: set() for table, in c.execute(
         "SELECT tablename FROM pg_tables WHERE schemaname=current_schema() ORDER BY tablename")
-        if table not in {"schema_versions","web_sessions","login_limits"}}
+        if table not in {"schema_versions","web_sessions","login_limits","invitations"}}
     for child, parent in c.execute("""SELECT c.relname,p.relname FROM pg_constraint f
             JOIN pg_class c ON f.conrelid=c.oid JOIN pg_class p ON f.confrelid=p.oid
             WHERE f.contype='f' AND c.relnamespace=current_schema()::regnamespace"""):
@@ -55,7 +55,7 @@ def restore(c, code, key, archive):
     if header != expected or set(tables) != set(rows):
         raise ValueError("Wrong centre or version")
     c.execute("SET LOCAL lock_timeout = '3s'")
-    targets = sql.SQL(",").join(map(sql.Identifier,tables+["web_sessions","login_limits"]))
+    targets = sql.SQL(",").join(map(sql.Identifier,tables+["web_sessions","login_limits","invitations"]))
     # No CASCADE. Referencing data outside the list aborts the entire transaction.
     c.execute(sql.SQL("TRUNCATE {}").format(targets))
     with c.cursor() as cur:

@@ -9,4 +9,10 @@
 <label>Authenticator code<input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" aria-describedby="help"></label>
 <small id="help">Required for centre owners. Enter the six digits from your authenticator app.</small>
 <button>Sign in</button><p id="message" role="alert"></p></form>
+<details><summary>Activate or recover a centre account</summary>
+<form id="activate"><label>Centre email<input name="email" type="email" autocomplete="username" required></label>
+<label>One-time code<input name="code" autocomplete="off" minlength="32" maxlength="32" required></label>
+<label>New password<input type="password" autocomplete="new-password" name="password" minlength="15" maxlength="256" required></label>
+<small>Use at least 15 characters. Your centre administrator can provide a code after confirming your identity.</small>
+<button>Set password</button><p role="status"></p></form></details>
 </main></body></html>

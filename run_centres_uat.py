@@ -11,7 +11,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 import pyotp
 
-from centre_admin import provision, account
+from centre_admin import provision, account, migrate
 
 ROOT = Path(__file__).resolve().parent
 HOME = ROOT / ".localpg"
@@ -48,6 +48,11 @@ def main():
         with config.open("x") as f:
             json.dump(settings,f)
     settings = json.loads(config.read_text())
+    with psycopg.connect(make_conninfo(dsn,dbname=DB),row_factory=dict_row) as c:
+        for code,_,_ in CENTRES:
+            migrate(c,code)
+            if not c.execute("SELECT 1 FROM app_users WHERE email='admin@example.test'").fetchone():
+                account(c,"admin@example.test",f"Fictional-{code}-2026","Admin",settings[code]["key"])
     processes = []
     try:
         for code,name,port in CENTRES:
@@ -57,10 +62,23 @@ def main():
                    ("PATH","SYSTEMROOT","USERPROFILE","TEMP","TMP","APPDATA","LOCALAPPDATA","WINDIR")}
             env.update(CENTRE_DATABASE_DSN=url,CENTRE_CODE=code,CENTRE_ORIGIN=origin,CENTRE_LOCAL_TEST="1",
                        CENTRE_MFA_KEY=settings[code]["key"], PORT=str(port))
-            processes.append(subprocess.Popen([sys.executable,"centre_server.py"],env=env,cwd=ROOT))
+            folder = HOME/"operations"/code
+            folder.mkdir(parents=True,exist_ok=True)
+            with (folder/"server.log").open("ab") as stream:
+                processes.append(subprocess.Popen([sys.executable,"centre_server.py"],env=env,cwd=ROOT,
+                                                  stdout=stream,stderr=stream))
             print(name,origin,flush=True)
         import time
+        import threading
+        from trial_monitor import run
+        def watch():
+            time.sleep(8)
+            run()
+        monitor = threading.Thread(target=watch,daemon=True)
+        monitor.start()
         while all(proc.poll() is None for proc in processes):
+            if not monitor.is_alive():
+                raise RuntimeError("Local backup and health monitor stopped")
             time.sleep(1)
     finally:
         for proc in processes:

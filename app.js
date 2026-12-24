@@ -2082,6 +2082,32 @@ function renderBillingAndAccess() {
     </tbody>
   `;
 
+  if (appConfig.centre_session) {
+    const isOwner = currentUserRole() === "Owner";
+    const admin = isOwner || currentUserRole() === "Admin";
+    qs('#userForm [name=active]').disabled = true;
+    qs("#userForm").hidden = !admin;
+    qs("#usersTable").hidden = !admin;
+    for (const select of document.querySelectorAll('#userForm [name=role], #usersTable [name=role]')) {
+      const row = select.closest("tr");
+      const locked = row && (row.dataset.user === state.current_user.id || select.value === "Owner" || (!isOwner && select.value === "Admin"));
+      if (row) {
+        row.querySelector("[name=email]").readOnly = true;
+        const reset = row.querySelector("[data-delete-user]");
+        reset.textContent = "New code";
+        reset.removeAttribute("data-delete-user");
+        reset.addEventListener("click", () => saveUser(row.dataset.user, true).catch(e => toast(e.message)));
+        if (locked) row.querySelectorAll("button,input,select").forEach(item => item.disabled = true);
+        row.cells[4].textContent = "Centre";
+      }
+      if (locked) continue;
+      const staff = select.value === "Staff";
+      for (const opt of [...select.options]) {
+        if (opt.value === "Owner" || (!isOwner && opt.value === "Admin") ||
+            (row && (opt.value === "Staff") !== staff)) opt.remove();
+      }
+    }
+  }
   qs("#discountTable").innerHTML = `
     <thead><tr><th>Code</th><th>Description</th><th>% Off</th><th>$ Off</th><th>Active</th><th>Actions</th></tr></thead>
     <tbody>
@@ -2120,7 +2146,7 @@ function renderBillingAndAccess() {
 
   document.querySelectorAll("[data-save-discount]").forEach((button) => button.addEventListener("click", () => saveDiscount(button.dataset.saveDiscount)));
   document.querySelectorAll("[data-delete-discount]").forEach((button) => button.addEventListener("click", () => deleteDiscount(button.dataset.deleteDiscount)));
-  document.querySelectorAll("[data-save-user]").forEach((button) => button.addEventListener("click", () => saveUser(button.dataset.saveUser)));
+  document.querySelectorAll("[data-save-user]").forEach((button) => button.addEventListener("click", () => saveUser(button.dataset.saveUser).catch(error => toast(error.message))));
   document.querySelectorAll("[data-delete-user]").forEach((button) => button.addEventListener("click", () => deleteUser(button.dataset.deleteUser)));
 
   renderDelegationPanel();
@@ -3367,8 +3393,10 @@ async function deleteDiscount(id) {
 async function addUser(event) {
   event.preventDefault();
   const data = formData(event.currentTarget);
-  await api("/api/users", { method: "POST", body: JSON.stringify(data) });
-  event.currentTarget.reset();
+  const form = event.currentTarget;
+  const result = await api("/api/users", { method: "POST", body: JSON.stringify(data) });
+  form.reset();
+  if (result.activation) showActivation(result.activation);
   const roleSelect = qs('#userForm [name="role"]');
   if (roleSelect) roleSelect.value = "Office Assistant";
   
@@ -3389,11 +3417,33 @@ async function addUser(event) {
   await load();
 }
 
-async function saveUser(id) {
+function showActivation(code) {
+  const dialog = document.createElement("dialog");
+  const label = document.createElement("p");
+  label.textContent = "Give this one-time code privately to the verified account holder. It expires in 30 minutes.";
+  const input = document.createElement("input");
+  input.readOnly = true;
+  input.value = code;
+  input.setAttribute("aria-label", "One-time activation code");
+  input.style.width = "min(28em, 70vw)";
+  const done = document.createElement("button");
+  done.textContent = "Close";
+  done.onclick = () => dialog.close();
+  dialog.addEventListener("close", () => dialog.remove());
+  dialog.append(label,input,done);
+  document.body.append(dialog);
+  dialog.showModal();
+  input.select();
+}
+
+async function saveUser(id, invite=false) {
   const row = qs(`tr[data-user="${id}"]`);
   const controls = [...row.querySelectorAll("input,select")];
   const data = Object.fromEntries(controls.map((el) => [el.name, el.value]));
-  await api(`/api/users/${id}`, { method: "PUT", body: JSON.stringify(data) });
+  if (invite && !confirm("Issue a one-time code and sign the user out of current sessions?")) return;
+  if (invite) data.invite = true;
+  const result = await api(`/api/users/${id}`, { method: "PUT", body: JSON.stringify(data) });
+  if (result.activation) showActivation(result.activation);
   toast("User access updated");
   await load();
 }
@@ -4354,7 +4404,7 @@ qs("#discountForm").addEventListener("submit", async (event) => {
   await load();
 });
 
-qs("#userForm").addEventListener("submit", addUser);
+qs("#userForm").addEventListener("submit", event => addUser(event).catch(error => toast(error.message)));
 
 qs("#delegationForm")?.addEventListener("submit", (event) => {
   event.preventDefault();

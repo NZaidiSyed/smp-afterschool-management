@@ -4,6 +4,8 @@ This branch is for synthetic UAT. The existing Render service starts app.py from
 
 ## Local trial
 
+See [the zero-cost UAT checklist](FREE_UAT.md) for the administrator, local backups, activation and CSV workflows.
+
 Use a disposable PostgreSQL 17 cluster dedicated to tests on 127.0.0.1. Install requirements.txt in a virtual environment. Supply SMP_TEST_POSTGRES_DSN as a private environment value for a local database administrator with database and role creation rights. Never point tests at a hosted or operational database.
 
     python -m unittest discover -s . -p "test_*.py" -v
@@ -36,7 +38,7 @@ Use a migration identity with CREATEROLE and schema creation rights and no publi
     python centre_admin.py account maple --role Staff --email teacher@example.test
     python centre_admin.py migrate maple cedar
 
-Creation prompts privately for the database login password, initial account password and pre-enrolled owner TOTP secret. Use a distinct generated database password of at least 24 characters. Use a secure enrollment channel and a separate authenticator entry for every owner account. Self-service enrollment and recovery remain outstanding. The operator provisions accounts via CLI. Session duration and maximum attempts live in each schema's security_settings. Defaults are 60 minutes and five attempts per address in ten minutes. Sessions expire server-side.
+Creation prompts privately for the database login password, initial account password and pre-enrolled owner TOTP secret. Use a distinct generated database password of at least 24 characters. Use a secure enrollment channel and a separate authenticator entry for every owner account. Admin-issued codes support non-owner enrollment and recovery. Owners still require an operator. The operator provisions accounts via CLI. Session duration and maximum attempts live in each schema's security_settings. Defaults are 60 minutes and five attempts per address in ten minutes. Sessions expire server-side.
 
 The migration command takes a reviewed list of centre codes. It locks in sorted order and commits the supplied batch in one transaction. It verifies migration history and SQL checksums. Append new numbered migrations instead of editing existing migrations or changing baseline helper functions to upgrade old schemas. Rehearse on restored copies before production. No conversion of the existing shared production schema is included.
 
@@ -70,5 +72,5 @@ For an app-only rollback, stop new writes and deploy the last tested immutable r
 
 - Existing live data needs an independently reviewed per-centre migration, reconciliation and rollback rehearsal. Keep the current production service unchanged until then.
 - Hosted HTTPS, secure cookies, proxy isolation, database privilege checks, restore timing, alert delivery and capacity have only local coverage or remain untested.
-- Legacy StaffBase PIN/mobile flows, self-service user management, external email/push and schedule-file import are deliberately unavailable on the isolated server. Some legacy controls still need adaptation. Test all business workflows before cutover.
+- Legacy StaffBase PIN/mobile flows, Excel schedule import and external delivery are unavailable. CSV imports require pre-enrolled staff. Some legacy controls still need adaptation. Test all business workflows before cutover.
 - Confirm each centre's jurisdiction and document the purposes and minimum data collected, guardian notice and authority, access and correction procedures, retention and deletion, breach response, vendor contracts, residency and support access. Obtain privacy review before using children's records. For Alberta, consult the [provincial PIPA overview](https://www.alberta.ca/personal-information-protection-act-overview). This checklist does not certify compliance.

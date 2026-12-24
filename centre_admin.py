@@ -68,7 +68,8 @@ def migrate(c, code):
         c.execute(sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(t))
         c.execute(sql.SQL("DROP POLICY IF EXISTS centre_service ON {}").format(t))
         c.execute(sql.SQL("CREATE POLICY centre_service ON {} TO {} USING (true) WITH CHECK (true)").format(t, ident))
-    c.execute(sql.SQL("GRANT UPDATE(last_step) ON credentials TO {}").format(ident))
+    c.execute(sql.SQL("GRANT INSERT, UPDATE(last_step,password_hash) ON credentials TO {}").format(ident))
+    c.execute(sql.SQL("GRANT INSERT, UPDATE(display_name,role,active) ON app_users TO {}").format(ident))
     c.execute(sql.SQL("GRANT USAGE ON ALL SEQUENCES IN SCHEMA {} TO {}").format(sql.Identifier(schema), ident))
 
 

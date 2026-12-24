@@ -427,11 +427,11 @@
   function renderImportPreview(preview){
     const weeksHtml=(preview.weeks||[]).map(w=>`<li><strong>${safe(w.week_start)}</strong> (${safe((w.sheets||[]).join(', '))}): ${w.shift_count} shift(s)</li>`).join('');
     const matchedHtml=(preview.matched_staff||[]).map(s=>`<span class="badge">${safe(s.name)}</span>`).join(' ')||'<span class="muted">None</span>';
-    const newHtml=(preview.new_staff||[]).map(s=>`<span class="badge warning">${safe(s.name)} · ${safe(s.role_title||'Teaching Assistant')} · PIN 1111</span>`).join(' ')||'<span class="muted">None (all matched)</span>';
+    const newHtml=(preview.new_staff||[]).map(s=>`<span class="badge warning">${safe(s.name)} · ${safe(s.role_title||'Teaching Assistant')} · Enrol first</span>`).join(' ')||'<span class="muted">None (all matched)</span>';
     const skippedCount=(preview.placeholders_skipped||[]).length;
     const warnItems=[...(preview.warnings||[]),...((preview.unparsed_cells||[]).slice(0,5).map(u=>`Skipped unparsed cell (${u.sheet} row ${u.row}): ${u.raw}`))];
     const warnHtml=warnItems.length?`<div class="issues"><strong>Notes</strong><ul>${warnItems.map(w=>`<li>${safe(w)}</li>`).join('')}</ul></div>`:'';
-    $('importPreview').innerHTML=`<div class="import-summary"><p><strong>${safe(preview.filename)}</strong> → <strong>${preview.total_shifts}</strong> shift(s) across <strong>${(preview.weeks||[]).length}</strong> week(s) (month ${safe(preview.inferred_month)})${skippedCount?` · ${skippedCount} placeholder slot(s) skipped`:''}</p><ul>${weeksHtml}</ul><p><strong>Matched existing staff (${(preview.matched_staff||[]).length}):</strong> ${matchedHtml}</p><p><strong>New staff to create with PIN 1111 (${(preview.new_staff||[]).length}):</strong> ${newHtml}</p>${warnHtml}</div>`;
+    $('importPreview').innerHTML=`<div class="import-summary"><p><strong>${safe(preview.filename)}</strong> → <strong>${preview.total_shifts}</strong> shift(s) across <strong>${(preview.weeks||[]).length}</strong> week(s) (month ${safe(preview.inferred_month)})${skippedCount?` · ${skippedCount} placeholder slot(s) skipped`:''}</p><ul>${weeksHtml}</ul><p><strong>Matched existing staff (${(preview.matched_staff||[]).length}):</strong> ${matchedHtml}</p><p><strong>Unmatched staff (${(preview.new_staff||[]).length}):</strong> ${newHtml}</p>${warnHtml}</div>`;
   }
   function openImportDialog(){
     if(dirty){setMessage('Save or discard local draft edits before importing.',true);return;}
@@ -439,7 +439,7 @@
     $('importForm').reset();
     $('importTargetMonth').value=month||'';
     $('importStartWeek').value='';
-    $('importCreateStaff').checked=true;
+    $('importCreateStaff').checked=!document.getElementById('centreLogout');
     $('importAutoAvail').checked=true;
     $('importPreview').textContent='';
     $('importConfirm').disabled=true;

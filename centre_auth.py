@@ -54,6 +54,7 @@ def login(c, data, key):
         event(c, row["id"] if row else None, "login", 401)
         return 401, None
     c.execute("DELETE FROM login_limits WHERE bucket=%s OR reset_at<=now()", (digest("email:"+email),))
+    c.execute("UPDATE login_limits SET attempts=attempts-1 WHERE bucket=%s",(digest("centre"),))
     c.execute("DELETE FROM web_sessions WHERE expires<=now()")
     token = secrets.token_urlsafe(32)
     c.execute("""INSERT INTO web_sessions VALUES (%s,%s,%s,now()+%s*interval '1 minute')""",
