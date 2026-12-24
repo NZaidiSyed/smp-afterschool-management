@@ -9,6 +9,18 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: isolated_ci_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SMP_TEST_POSTGRES_DSN: postgresql://postgres:isolated_ci_only@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,6 +34,9 @@ jobs:
       - name: Check Python & JS syntax
         run: |
           python -m py_compile app.py attendance.py staff_scheduling.py staff_schedule_import.py staff_attendance.py test_*.py
+          node --check app.js
+          node --check centre-login.js
+          node --check centre-logout.js
           node --check staff-scheduler.js
           node --check sw.js
           python -c "import re, subprocess, os; html = open('staffbase.html', encoding='utf-8').read(); scripts = re.findall(r'<script>(.*?)</script>', html, re.S); open('/tmp/sb_check.js', 'w', encoding='utf-8').write(scripts[-1]); subprocess.run(['node', '--check', '/tmp/sb_check.js'], check=True); os.remove('/tmp/sb_check.js')"

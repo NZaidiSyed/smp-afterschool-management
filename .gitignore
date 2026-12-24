@@ -11,3 +11,7 @@ __pycache__/
 .env.*
 server.out.log
 server.err.log
+
+.localpg/
+.venv/
+*.enc

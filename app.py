@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager, closing
 import re
 import shutil
 import sqlite3
@@ -802,15 +803,31 @@ def ensure_meta_defaults():
         conn.commit()
 
 
+# Set once by the isolated centre entry point, never from a request.
+centre_connection = None
+
+
 def db():
+    if centre_connection is not None:
+        return centre_connection()
     if PG_MODE:
         if psycopg is None:
             raise RuntimeError("psycopg is required when DATABASE_URL/SUPABASE_DB_URL is configured")
-        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row, options="-c search_path=public")
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+@contextmanager
+def managed_db():
+    if PG_MODE:
+        with db() as conn:
+            yield conn
+    else:
+        with closing(db()) as conn, conn:
+            yield conn
 
 
 def rowdict(row):
@@ -873,7 +890,7 @@ def current_org_id(conn):
         return None
     if SMP_ORGANIZATION_ID:
         return SMP_ORGANIZATION_ID
-    rows = conn.execute("SELECT id::text AS id FROM public.organizations ORDER BY created_at LIMIT 2").fetchall()
+    rows = conn.execute("SELECT id::text AS id FROM organizations ORDER BY created_at LIMIT 2").fetchall()
     if len(rows) == 1:
         SMP_ORGANIZATION_ID = rows[0]["id"]
         return SMP_ORGANIZATION_ID
@@ -881,7 +898,7 @@ def current_org_id(conn):
         raise RuntimeError("SMP_ORGANIZATION_ID must be set when multiple organizations exist")
     row = conn.execute(
         """
-        INSERT INTO public.organizations(name, details, subjects_offered, current_month)
+        INSERT INTO organizations(name, details, subjects_offered, current_month)
         VALUES (%s, %s, %s, %s)
         RETURNING id::text AS id
         """,
@@ -900,7 +917,7 @@ def current_org_id(conn):
 def current_branch_id(conn):
     if PG_MODE:
         org_id = current_org_id(conn)
-        row = conn.execute("SELECT id::text AS id FROM public.branches WHERE organization_id=%s ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
+        row = conn.execute("SELECT id::text AS id FROM branches WHERE organization_id=%s ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
         return rowdict(row)["id"] if row else None
     else:
         row = conn.execute("SELECT id FROM branches ORDER BY created_at LIMIT 1").fetchone()
@@ -908,12 +925,14 @@ def current_branch_id(conn):
 
 
 def ensure_access_tables(conn):
+    if centre_connection is not None:
+        return  # Managed by versioned centre migrations.
     if PG_MODE:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.app_users (
+            CREATE TABLE IF NOT EXISTS app_users (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
                 email text not null,
                 display_name text,
                 role text not null default 'Office Assistant',
@@ -924,10 +943,10 @@ def ensure_access_tables(conn):
             )
             """
         )
-        conn.execute("ALTER TABLE public.app_users DROP CONSTRAINT IF EXISTS app_users_role_check")
+        conn.execute("ALTER TABLE app_users DROP CONSTRAINT IF EXISTS app_users_role_check")
         conn.execute(
             """
-            ALTER TABLE public.app_users
+            ALTER TABLE app_users
             ADD CONSTRAINT app_users_role_check
             CHECK (role in ('Owner', 'Admin', 'Office Manager', 'Office Assistant', 'Staff'))
             """
@@ -954,13 +973,15 @@ def ensure_access_tables(conn):
 
 
 def ensure_status_change_table(conn):
+    if centre_connection is not None:
+        return  # Managed by versioned centre migrations.
     if PG_MODE:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.student_status_changes (
+            CREATE TABLE IF NOT EXISTS student_status_changes (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
-                student_id uuid not null references public.students(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
+                student_id uuid not null references students(id) on delete cascade,
                 previous_status text not null,
                 new_status text not null,
                 changed_at timestamptz not null default now(),
@@ -986,15 +1007,17 @@ def ensure_status_change_table(conn):
 
 
 def ensure_student_audit_tables(conn):
+    if centre_connection is not None:
+        return  # Managed by versioned centre migrations.
     if PG_MODE:
-        conn.execute("ALTER TABLE public.students ADD COLUMN IF NOT EXISTS deleted_at timestamptz")
-        conn.execute("ALTER TABLE public.students ADD COLUMN IF NOT EXISTS deleted_by text")
-        conn.execute("ALTER TABLE public.students ADD COLUMN IF NOT EXISTS delete_reason text")
+        conn.execute("ALTER TABLE students ADD COLUMN IF NOT EXISTS deleted_at timestamptz")
+        conn.execute("ALTER TABLE students ADD COLUMN IF NOT EXISTS deleted_by text")
+        conn.execute("ALTER TABLE students ADD COLUMN IF NOT EXISTS delete_reason text")
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.audit_logs (
+            CREATE TABLE IF NOT EXISTS audit_logs (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid references public.organizations(id) on delete cascade,
+                organization_id uuid references organizations(id) on delete cascade,
                 entity_type text not null,
                 entity_id text,
                 action text not null,
@@ -1030,10 +1053,12 @@ def ensure_student_audit_tables(conn):
 
 
 def ensure_pending_status_columns(conn):
+    if centre_connection is not None:
+        return  # Managed by versioned centre migrations.
     columns = ("pending_status", "pending_status_date")
     if PG_MODE:
         for name in columns:
-            conn.execute(f"ALTER TABLE public.students ADD COLUMN IF NOT EXISTS {name} TEXT")
+            conn.execute(f"ALTER TABLE students ADD COLUMN IF NOT EXISTS {name} TEXT")
     else:
         existing = {row["name"] for row in conn.execute("PRAGMA table_info(students)")}
         for name in columns:
@@ -1041,7 +1066,7 @@ def ensure_pending_status_columns(conn):
                 conn.execute(f"ALTER TABLE students ADD COLUMN {name} TEXT")
     ensure_status_change_table(conn)
     if PG_MODE:
-        conn.execute("ALTER TABLE public.student_status_changes ADD COLUMN IF NOT EXISTS change_date TEXT")
+        conn.execute("ALTER TABLE student_status_changes ADD COLUMN IF NOT EXISTS change_date TEXT")
     elif "change_date" not in {row["name"] for row in conn.execute("PRAGMA table_info(student_status_changes)")}:
         conn.execute("ALTER TABLE student_status_changes ADD COLUMN change_date TEXT")
 
@@ -1054,7 +1079,7 @@ def record_audit(conn, action, entity_type, entity_id=None, summary="", before=N
     if PG_MODE:
         conn.execute(
             """
-            INSERT INTO public.audit_logs(organization_id, branch_id, entity_type, entity_id, action, actor_email, summary, before_json, after_json)
+            INSERT INTO audit_logs(organization_id, branch_id, entity_type, entity_id, action, actor_email, summary, before_json, after_json)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb)
             """,
             (current_org_id(conn), branch_id, entity_type, str(entity_id or ""), action, actor_email, summary, before_json, after_json),
@@ -1070,13 +1095,15 @@ def record_audit(conn, action, entity_type, entity_id=None, summary="", before=N
 
 
 def ensure_student_schedule_tables(conn):
+    if centre_connection is not None:
+        return  # Managed by versioned centre migrations.
     if PG_MODE:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.student_schedules (
+            CREATE TABLE IF NOT EXISTS student_schedules (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
-                student_id uuid not null references public.students(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
+                student_id uuid not null references students(id) on delete cascade,
                 weekday text not null,
                 start_time time not null,
                 end_time time not null,
@@ -1086,7 +1113,7 @@ def ensure_student_schedule_tables(conn):
             )
             """
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_student_schedules_org_student ON public.student_schedules(organization_id, student_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_student_schedules_org_student ON student_schedules(organization_id, student_id)")
         return
     conn.execute(
         """
@@ -1158,7 +1185,7 @@ def get_student_schedules(conn, student_ids=None):
                    to_char(start_time, 'HH24:MI') AS start_time,
                    to_char(end_time, 'HH24:MI') AS end_time,
                    active
-            FROM public.student_schedules
+            FROM student_schedules
             WHERE organization_id=%s AND active=true
             ORDER BY student_id, start_time
             """,
@@ -1186,11 +1213,11 @@ def save_student_schedules(conn, student_id, schedules):
     cleaned = normalize_student_schedules(schedules)
     if PG_MODE:
         org_id = current_org_id(conn)
-        conn.execute("DELETE FROM public.student_schedules WHERE organization_id=%s AND student_id=%s", (org_id, str(student_id)))
+        conn.execute("DELETE FROM student_schedules WHERE organization_id=%s AND student_id=%s", (org_id, str(student_id)))
         for item in cleaned:
             conn.execute(
                 """
-                INSERT INTO public.student_schedules(organization_id, student_id, weekday, start_time, end_time)
+                INSERT INTO student_schedules(organization_id, student_id, weekday, start_time, end_time)
                 VALUES (%s,%s,%s,%s,%s)
                 """,
                 (org_id, str(student_id), item["weekday"], item["start_time"], item["end_time"]),
@@ -1205,11 +1232,13 @@ def save_student_schedules(conn, student_id, schedules):
 
 
 def ensure_staff_tables(conn):
+    if centre_connection is not None:
+        return  # Managed by versioned centre migrations.
     # --- Multi-Tenant and Multi-Branch Migrations ---
     if PG_MODE:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.organizations (
+            CREATE TABLE IF NOT EXISTS organizations (
                 id uuid primary key default gen_random_uuid(),
                 name text not null,
                 slug text not null,
@@ -1223,9 +1252,9 @@ def ensure_staff_tables(conn):
         )
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.branches (
+            CREATE TABLE IF NOT EXISTS branches (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
                 name text not null,
                 slug text not null,
                 code text,
@@ -1235,16 +1264,16 @@ def ensure_staff_tables(conn):
             )
             """
         )
-        conn.execute("ALTER TABLE public.organizations ADD COLUMN IF NOT EXISTS slug text")
-        conn.execute("UPDATE public.organizations SET slug='smp-kumon' WHERE slug IS NULL")
-        conn.execute("ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS slug text")
-        conn.execute("UPDATE public.branches SET slug='calgary-ne' WHERE slug IS NULL")
-        conn.execute("ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS code text")
-        conn.execute("ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS settings jsonb")
-        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_branches_org_slug ON public.branches(organization_id, slug)")
+        conn.execute("ALTER TABLE organizations ADD COLUMN IF NOT EXISTS slug text")
+        conn.execute("UPDATE organizations SET slug='smp-kumon' WHERE slug IS NULL")
+        conn.execute("ALTER TABLE branches ADD COLUMN IF NOT EXISTS slug text")
+        conn.execute("UPDATE branches SET slug='calgary-ne' WHERE slug IS NULL")
+        conn.execute("ALTER TABLE branches ADD COLUMN IF NOT EXISTS code text")
+        conn.execute("ALTER TABLE branches ADD COLUMN IF NOT EXISTS settings jsonb")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_branches_org_slug ON branches(organization_id, slug)")
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.app_meta (
+            CREATE TABLE IF NOT EXISTS app_meta (
                 key text primary key,
                 value text not null
             )
@@ -1252,26 +1281,26 @@ def ensure_staff_tables(conn):
         )
         conn.commit()
         
-        org_row = conn.execute("SELECT id::text AS id FROM public.organizations ORDER BY created_at LIMIT 1").fetchone()
+        org_row = conn.execute("SELECT id::text AS id FROM organizations ORDER BY created_at LIMIT 1").fetchone()
         if org_row:
             default_org_id = rowdict(org_row)["id"]
         else:
             new_org = conn.execute(
                 """
-                INSERT INTO public.organizations(name, slug, details, subjects_offered, current_month)
+                INSERT INTO organizations(name, slug, details, subjects_offered, current_month)
                 VALUES ('SMP Kumon', 'smp-kumon', 'Kumon Learning Center', '[]', 'July 2026') RETURNING id::text AS id
                 """
             ).fetchone()
             default_org_id = rowdict(new_org)["id"]
             conn.commit()
             
-        branch_row = conn.execute("SELECT id::text AS id FROM public.branches WHERE organization_id=%s ORDER BY created_at LIMIT 1", (default_org_id,)).fetchone()
+        branch_row = conn.execute("SELECT id::text AS id FROM branches WHERE organization_id=%s ORDER BY created_at LIMIT 1", (default_org_id,)).fetchone()
         if branch_row:
             default_branch_id = rowdict(branch_row)["id"]
         else:
             new_br = conn.execute(
                 """
-                INSERT INTO public.branches(organization_id, name, slug, settings)
+                INSERT INTO branches(organization_id, name, slug, settings)
                 VALUES (%s, 'Calgary NE', 'calgary-ne', '{}') RETURNING id::text AS id
                 """,
                 (default_org_id,)
@@ -1349,14 +1378,14 @@ def ensure_staff_tables(conn):
             col_check = conn.execute(
                 """
                 SELECT 1 FROM information_schema.columns
-                WHERE table_schema = 'public' AND table_name = %s AND column_name = 'branch_id'
+                WHERE table_schema = current_schema() AND table_name = %s AND column_name = 'branch_id'
                 """,
                 (table_name,)
             ).fetchone()
             if not col_check:
-                conn.execute(f"ALTER TABLE public.{table_name} ADD COLUMN branch_id uuid REFERENCES public.branches(id) ON DELETE CASCADE")
+                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN branch_id uuid REFERENCES branches(id) ON DELETE CASCADE")
                 conn.commit()
-            conn.execute(f"UPDATE public.{table_name} SET branch_id = %s WHERE branch_id IS NULL", (default_branch_id,))
+            conn.execute(f"UPDATE {table_name} SET branch_id = %s WHERE branch_id IS NULL", (default_branch_id,))
             conn.commit()
         else:
             exists = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,)).fetchone()
@@ -1381,9 +1410,9 @@ def ensure_staff_tables(conn):
     if PG_MODE:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.staff_members (
+            CREATE TABLE IF NOT EXISTS staff_members (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
                 staff_name text not null,
                 role_title text,
                 subject text,
@@ -1399,22 +1428,22 @@ def ensure_staff_tables(conn):
             """
         )
         ensure_branch_column("staff_members")
-        conn.execute("ALTER TABLE public.staff_members ADD COLUMN IF NOT EXISTS pin_hash text")
-        conn.execute("ALTER TABLE public.staff_members ADD COLUMN IF NOT EXISTS password_hash text")
-        conn.execute("ALTER TABLE public.staff_members ADD COLUMN IF NOT EXISTS role varchar(50) not null default 'staff'")
-        conn.execute("ALTER TABLE public.staff_members ADD COLUMN IF NOT EXISTS avatar_initials varchar(5) not null default 'ST'")
-        conn.execute("ALTER TABLE public.staff_members ADD COLUMN IF NOT EXISTS avatar_color varchar(10) not null default '#6366f1'")
-        conn.execute("ALTER TABLE public.staff_members ADD COLUMN IF NOT EXISTS expo_push_token text")
-        conn.execute("ALTER TABLE public.staff_members ADD COLUMN IF NOT EXISTS notifications_last_checked_at timestamptz")
-        conn.execute("UPDATE public.staff_members SET role='administrator' WHERE email IN ('syedzaidipk@gmail.com', 'najampk@gmail.com')")
-        conn.execute("UPDATE public.staff_members SET role='principal_owner' WHERE email='aneelanajam1@gmail.com'")
+        conn.execute("ALTER TABLE staff_members ADD COLUMN IF NOT EXISTS pin_hash text")
+        conn.execute("ALTER TABLE staff_members ADD COLUMN IF NOT EXISTS password_hash text")
+        conn.execute("ALTER TABLE staff_members ADD COLUMN IF NOT EXISTS role varchar(50) not null default 'staff'")
+        conn.execute("ALTER TABLE staff_members ADD COLUMN IF NOT EXISTS avatar_initials varchar(5) not null default 'ST'")
+        conn.execute("ALTER TABLE staff_members ADD COLUMN IF NOT EXISTS avatar_color varchar(10) not null default '#6366f1'")
+        conn.execute("ALTER TABLE staff_members ADD COLUMN IF NOT EXISTS expo_push_token text")
+        conn.execute("ALTER TABLE staff_members ADD COLUMN IF NOT EXISTS notifications_last_checked_at timestamptz")
+        conn.execute("UPDATE staff_members SET role='administrator' WHERE email IN ('syedzaidipk@gmail.com', 'najampk@gmail.com')")
+        conn.execute("UPDATE staff_members SET role='principal_owner' WHERE email='aneelanajam1@gmail.com'")
 
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.staff_schedules (
+            CREATE TABLE IF NOT EXISTS staff_schedules (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
-                staff_id uuid not null references public.staff_members(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
+                staff_id uuid not null references staff_members(id) on delete cascade,
                 week_start varchar(10) not null default '2026-05-26',
                 weekday text not null,
                 shift_type text not null default 'Work',
@@ -1430,14 +1459,14 @@ def ensure_staff_tables(conn):
             """
         )
         ensure_branch_column("staff_schedules")
-        conn.execute("ALTER TABLE public.staff_schedules ADD COLUMN IF NOT EXISTS week_start varchar(10) not null default '2026-05-26'")
-        conn.execute("ALTER TABLE public.staff_schedules ADD COLUMN IF NOT EXISTS acknowledged boolean not null default false")
+        conn.execute("ALTER TABLE staff_schedules ADD COLUMN IF NOT EXISTS week_start varchar(10) not null default '2026-05-26'")
+        conn.execute("ALTER TABLE staff_schedules ADD COLUMN IF NOT EXISTS acknowledged boolean not null default false")
         conn.commit()
         try:
             exists = conn.execute("SELECT 1 FROM pg_constraint WHERE conname = 'staff_schedules_staff_id_week_start_weekday_key'").fetchone()
             if not exists:
-                conn.execute("ALTER TABLE public.staff_schedules DROP CONSTRAINT IF EXISTS staff_schedules_staff_id_weekday_key")
-                conn.execute("ALTER TABLE public.staff_schedules ADD CONSTRAINT staff_schedules_staff_id_week_start_weekday_key UNIQUE(staff_id, week_start, weekday)")
+                conn.execute("ALTER TABLE staff_schedules DROP CONSTRAINT IF EXISTS staff_schedules_staff_id_weekday_key")
+                conn.execute("ALTER TABLE staff_schedules ADD CONSTRAINT staff_schedules_staff_id_week_start_weekday_key UNIQUE(staff_id, week_start, weekday)")
                 conn.commit()
         except Exception as e:
             conn.rollback()
@@ -1446,10 +1475,10 @@ def ensure_staff_tables(conn):
 
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.staff_shift_punches (
+            CREATE TABLE IF NOT EXISTS staff_shift_punches (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
-                staff_id uuid not null references public.staff_members(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
+                staff_id uuid not null references staff_members(id) on delete cascade,
                 punch_date date not null default current_date,
                 clock_in text,
                 clock_out text,
@@ -1464,10 +1493,10 @@ def ensure_staff_tables(conn):
         ensure_branch_column("staff_shift_punches")
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.time_off_requests (
+            CREATE TABLE IF NOT EXISTS time_off_requests (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
-                staff_id uuid not null references public.staff_members(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
+                staff_id uuid not null references staff_members(id) on delete cascade,
                 start_date date not null,
                 end_date date not null,
                 reason text not null,
@@ -1483,14 +1512,14 @@ def ensure_staff_tables(conn):
         ensure_branch_column("time_off_requests")
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.shift_swap_requests (
+            CREATE TABLE IF NOT EXISTS shift_swap_requests (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
-                requester_id uuid not null references public.staff_members(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
+                requester_id uuid not null references staff_members(id) on delete cascade,
                 shift_date date not null,
                 reason text not null,
                 status varchar(20) not null default 'open',
-                claimed_by_id uuid references public.staff_members(id),
+                claimed_by_id uuid references staff_members(id),
                 posted_at timestamptz not null default now()
             )
             """
@@ -1498,9 +1527,9 @@ def ensure_staff_tables(conn):
         ensure_branch_column("shift_swap_requests")
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.announcements (
+            CREATE TABLE IF NOT EXISTS announcements (
                 id uuid primary key default gen_random_uuid(),
-                organization_id uuid not null references public.organizations(id) on delete cascade,
+                organization_id uuid not null references organizations(id) on delete cascade,
                 title text not null,
                 body text not null,
                 date text not null,
@@ -1638,7 +1667,8 @@ def ensure_staff_tables(conn):
             """
         )
         ensure_branch_column("announcements")
-    ensure_staff_attendance_schema(conn, pg=PG_MODE)
+    if centre_connection is None:
+        ensure_staff_attendance_schema(conn, pg=PG_MODE)
 
 
 # JWT & Security helpers for Staff mobile app
@@ -1740,7 +1770,7 @@ def scheduler_legacy_draft(conn, week):
     """Read old rows for this branch; never rewrite or automatically publish them."""
     branch = current_branch_id(conn)
     if PG_MODE:
-        records = conn.execute("SELECT s.* FROM public.staff_schedules s JOIN public.staff_members m ON m.id=s.staff_id WHERE s.week_start=%s AND m.branch_id=%s AND m.organization_id=%s AND m.active=true", (week, branch, current_org_id(conn))).fetchall()
+        records = conn.execute("SELECT s.* FROM staff_schedules s JOIN staff_members m ON m.id=s.staff_id WHERE s.week_start=%s AND m.branch_id=%s AND m.organization_id=%s AND m.active=true", (week, branch, current_org_id(conn))).fetchall()
     else:
         records = conn.execute("SELECT s.* FROM staff_schedules s JOIN staff_members m ON m.id=s.staff_id WHERE s.week_start=? AND m.branch_id=? AND m.active=1", (week, branch)).fetchall()
     from uuid import uuid5, NAMESPACE_URL
@@ -1775,7 +1805,7 @@ def scheduler_published_rows(conn, week, legacy, staff_id=None):
     if not row or not row['published_revision']:
         return legacy
     if PG_MODE:
-        members = conn.execute("SELECT id::text AS id FROM public.staff_members WHERE branch_id=%s AND organization_id=%s", (current_branch_id(conn), current_org_id(conn))).fetchall()
+        members = conn.execute("SELECT id::text AS id FROM staff_members WHERE branch_id=%s AND organization_id=%s", (current_branch_id(conn), current_org_id(conn))).fetchall()
     else:
         members = conn.execute("SELECT id FROM staff_members WHERE branch_id=?", (current_branch_id(conn),)).fetchall()
     ids = {str(m['id']) for m in members}
@@ -1915,7 +1945,7 @@ def staff_centre_name(organization, branch, configured_name=None):
 
 def staff_announcements(conn):
     branch = current_branch_id(conn)
-    table = "public.announcements" if PG_MODE else "announcements"
+    table = "announcements" if PG_MODE else "announcements"
     organization = "organization_id=? AND " if PG_MODE else ""
     scope = (current_org_id(conn), branch) if PG_MODE else (branch,)
     rows = execute(conn, f"""
@@ -1928,7 +1958,8 @@ def staff_announcements(conn):
 
 def staff_data_snapshot(conn, staff_id=None):
     from datetime import datetime
-    ensure_staff_attendance_schema(conn, pg=PG_MODE)
+    if centre_connection is None:
+        ensure_staff_attendance_schema(conn, pg=PG_MODE)
     branch_id = current_branch_id(conn)
     tz_name = str(centre_timezone(conn, branch_id)) if branch_id is not None else DEFAULT_CENTRE_TIMEZONE
     week_start = get_monday_of_current_week()
@@ -1942,7 +1973,7 @@ def staff_data_snapshot(conn, staff_id=None):
             can_view_pay = not PG_MODE
         else:
             if PG_MODE:
-                role_row = conn.execute("SELECT role_title, role FROM public.staff_members WHERE id=%s", (str(staff_id),)).fetchone()
+                role_row = conn.execute("SELECT role_title, role FROM staff_members WHERE id=%s", (str(staff_id),)).fetchone()
             else:
                 role_row = conn.execute("SELECT role_title, role FROM staff_members WHERE id=?", (int(staff_id),)).fetchone()
             if role_row:
@@ -1952,11 +1983,11 @@ def staff_data_snapshot(conn, staff_id=None):
                 is_manager = can_view_pay or staff_portal_role(role_val) == "office_manager"
     
     if PG_MODE:
-        members = conn.execute("SELECT id::text as id, staff_name, email, role_title, role, subject, phone, pin, hourly_rate, (COALESCE(pin,'') <> '' OR COALESCE(pin_hash,'') <> '') AS has_pin, active FROM public.staff_members").fetchall()
-        schedules = conn.execute("SELECT * FROM public.staff_schedules WHERE week_start=%s", (week_start,)).fetchall()
-        punches = conn.execute("SELECT * FROM public.staff_shift_punches").fetchall()
-        requests = conn.execute("SELECT * FROM public.time_off_requests").fetchall()
-        swaps = conn.execute("SELECT * FROM public.shift_swap_requests").fetchall()
+        members = conn.execute("SELECT id::text as id, staff_name, email, role_title, role, subject, phone, pin, hourly_rate, (COALESCE(pin,'') <> '' OR COALESCE(pin_hash,'') <> '') AS has_pin, active FROM staff_members").fetchall()
+        schedules = conn.execute("SELECT * FROM staff_schedules WHERE week_start=%s", (week_start,)).fetchall()
+        punches = conn.execute("SELECT * FROM staff_shift_punches").fetchall()
+        requests = conn.execute("SELECT * FROM time_off_requests").fetchall()
+        swaps = conn.execute("SELECT * FROM shift_swap_requests").fetchall()
     else:
         members = conn.execute("SELECT id, staff_name, email, role_title, role, subject, phone, pin, hourly_rate, (COALESCE(pin,'') <> '' OR COALESCE(pin_hash,'') <> '') AS has_pin, active FROM staff_members").fetchall()
         schedules = conn.execute("SELECT * FROM staff_schedules WHERE week_start=?", (week_start,)).fetchall()
@@ -1973,7 +2004,7 @@ def staff_data_snapshot(conn, staff_id=None):
         acked_staff = set()
         if publication and publication['published_revision']:
             try:
-                notif_table = "public.scheduler_notifications" if PG_MODE else "scheduler_notifications"
+                notif_table = "scheduler_notifications" if PG_MODE else "scheduler_notifications"
                 ack_rows = execute(
                     conn,
                     f"SELECT staff_id FROM {notif_table} WHERE scope=? AND week_start=? AND schedule_revision=? AND acknowledged_at IS NOT NULL",
@@ -2120,7 +2151,7 @@ def staff_data_snapshot(conn, staff_id=None):
         try:
             import json
             if PG_MODE:
-                meta_row = conn.execute("SELECT value FROM public.app_meta WHERE key=%s", ("teacher_assignments",)).fetchone()
+                meta_row = conn.execute("SELECT value FROM app_meta WHERE key=%s", ("teacher_assignments",)).fetchone()
             else:
                 meta_row = conn.execute("SELECT value FROM app_meta WHERE key=?", ("teacher_assignments",)).fetchone()
             if meta_row:
@@ -2132,7 +2163,7 @@ def staff_data_snapshot(conn, staff_id=None):
     org_name = settings["institution_name"]
     branch_name = settings["branch_name"]
     branch_code = settings["branch_code"] or ""
-    branch_table = "public.branches" if PG_MODE else "branches"
+    branch_table = "branches" if PG_MODE else "branches"
     branch_row = execute(conn, f"SELECT settings FROM {branch_table} WHERE id=?", (current_branch_id(conn),)).fetchone()
     branch_settings = branch_settings_dict(branch_row["settings"]) if branch_row else {}
 
@@ -2197,7 +2228,7 @@ def send_email_notification(to_email, subject, plain_text, html_content=None):
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
             with urllib.request.urlopen(req) as resp:
                 if resp.status in [200, 201, 202]:
-                    print(f"Email sent via SendGrid to {to_email}")
+                    print("SendGrid delivery complete")
                     return True
         except Exception as e:
             print("Failed to send email via SendGrid:", e)
@@ -2226,18 +2257,14 @@ def send_email_notification(to_email, subject, plain_text, html_content=None):
                 if user and passwd:
                     server.login(user, passwd)
                 server.sendmail(from_addr, [to_email], msg.as_string())
-            print(f"Email sent via SMTP to {to_email}")
+            print("SMTP delivery complete")
             return True
         except Exception as e:
             print("Failed to send email via SMTP:", e)
             
-    # 3. Fallback: Log it locally
-    print(f"=== AUTOMATED EMAIL SIMULATION ===")
-    print(f"To: {to_email}")
-    print(f"Subject: {subject}")
-    print(f"Body:\n{plain_text}")
-    print(f"===================================")
-    # Write to a mock file inside DATA_DIR for UAT verification (keeps workspace clean)
+    # Keep simulated welcome messages out of logs and production storage.
+    if PG_MODE:
+        return False
     try:
         import time
         emails_dir = Path(DATA_DIR) / "emails"
@@ -2245,7 +2272,7 @@ def send_email_notification(to_email, subject, plain_text, html_content=None):
         safe_mail = re.sub(r"[^a-zA-Z0-9_.@-]+", "_", str(to_email))
         filename = emails_dir / f"welcome_{safe_mail}_{int(time.time())}.txt"
         filename.write_text(f"Subject: {subject}\nTo: {to_email}\n\n{plain_text}", encoding="utf-8")
-        print(f"Mock email file saved to: {filename}")
+        print("Simulation message saved")
     except Exception as e:
         print("Failed to save mock email file:", e)
     return False
@@ -2380,7 +2407,7 @@ def list_app_users(conn):
         rows = conn.execute(
             """
             SELECT id::text AS id, email, display_name, role, active, created_at
-            FROM public.app_users
+            FROM app_users
             WHERE organization_id=%s
             ORDER BY role, email
             """,
@@ -2399,11 +2426,11 @@ def ensure_first_admin(conn, user):
     name = user.get("name") or email
     if PG_MODE:
         org_id = current_org_id(conn)
-        count = conn.execute("SELECT count(*) AS c FROM public.app_users WHERE organization_id=%s", (org_id,)).fetchone()["c"]
+        count = conn.execute("SELECT count(*) AS c FROM app_users WHERE organization_id=%s", (org_id,)).fetchone()["c"]
         if int(count or 0) == 0:
             conn.execute(
                 """
-                INSERT INTO public.app_users(organization_id, email, display_name, role, active)
+                INSERT INTO app_users(organization_id, email, display_name, role, active)
                 VALUES (%s,%s,%s,'Admin',true)
                 ON CONFLICT (organization_id, email) DO NOTHING
                 """,
@@ -2440,7 +2467,7 @@ def get_user_access(conn, user):
         row = conn.execute(
             """
             SELECT id::text AS id, email, display_name, role, active
-            FROM public.app_users
+            FROM app_users
             WHERE organization_id=%s AND lower(email)=lower(%s)
             """,
             (current_org_id(conn), email),
@@ -2460,7 +2487,7 @@ def active_admin_count(conn):
         row = conn.execute(
             """
             SELECT count(*) AS c
-            FROM public.app_users
+            FROM app_users
             WHERE organization_id=%s AND role='Admin' AND active=true
             """,
             (current_org_id(conn),),
@@ -2492,14 +2519,14 @@ def get_settings(conn):
             SELECT name, phone, details, subjects_offered, current_month, support_email,
                    to_char(operating_start, 'HH24:MI') AS operating_start,
                    to_char(operating_end, 'HH24:MI') AS operating_end
-            FROM public.organizations
+            FROM organizations
             WHERE id=%s
             """,
             (org_id,),
         ).fetchone()
         branch_row = conn.execute(
             """
-            SELECT name, code, settings FROM public.branches
+            SELECT name, code, settings FROM branches
             WHERE organization_id=%s
             ORDER BY created_at LIMIT 1
             """,
@@ -2507,7 +2534,7 @@ def get_settings(conn):
         ).fetchone()
         
         meta_row = conn.execute(
-            "SELECT value FROM public.app_meta WHERE key=%s",
+            "SELECT value FROM app_meta WHERE key=%s",
             ("center_setup_completed",)
         ).fetchone()
         setup_completed = rowdict(meta_row)["value"] if meta_row else "0"
@@ -2658,7 +2685,7 @@ def normalize_student(data):
                     rate = conn.execute(
                         """
                         SELECT monthly_fee
-                        FROM public.rates
+                        FROM rates
                         WHERE organization_id=%s AND lower(subject)=lower(%s) AND rate_type=%s
                         """,
                         (current_org_id(conn), subject, rate_type),
@@ -3044,8 +3071,8 @@ def preview_reconciliation(rows, payment_method="PAD", match_rules=None):
             alias_rows = conn.execute(
                 """
                 SELECT pa.student_id::text AS student_id, pa.alias
-                FROM public.payer_aliases pa
-                JOIN public.students s ON pa.student_id = s.id
+                FROM payer_aliases pa
+                JOIN students s ON pa.student_id = s.id
                 WHERE pa.organization_id=%s AND s.branch_id=%s
                 """,
                 (current_org_id(conn), branch_id),
@@ -3053,7 +3080,7 @@ def preview_reconciliation(rows, payment_method="PAD", match_rules=None):
             history_rows = conn.execute(
                 """
                 SELECT student_id::text AS student_id, description, amount, month_label, applied_at
-                FROM public.payment_import_rows
+                FROM payment_import_rows
                 WHERE organization_id = %s AND match_status = 'approved'
                 ORDER BY applied_at DESC, id DESC
                 """,
@@ -3291,7 +3318,7 @@ def reconciliation_summary(conn):
         rows = conn.execute(
             """
             SELECT match_status, COUNT(*) AS count, COALESCE(SUM(amount),0) AS total
-            FROM public.payment_import_rows
+            FROM payment_import_rows
             WHERE organization_id=%s
             GROUP BY match_status
             """,
@@ -3437,7 +3464,7 @@ def apply_fee_import(rows, actor_email="system"):
                 if PG_MODE:
                     conn.execute(
                         """
-                        INSERT INTO public.payments(organization_id, student_id, month_label, amount, payment_verified, payment_source)
+                        INSERT INTO payments(organization_id, student_id, month_label, amount, payment_verified, payment_source)
                         VALUES (%s,%s,%s,%s,true,'fee import')
                         ON CONFLICT(student_id, month_label)
                         DO UPDATE SET amount=excluded.amount, payment_verified=true, updated_at=now()
@@ -3485,7 +3512,7 @@ def get_students(conn, include_deleted=False):
                    subjects, rate_type, std_monthly_fee, payment_method, phone, email, siblings,
                    notes, last_modification, deleted_at, deleted_by, delete_reason, created_at, updated_at,
                    pending_status, pending_status_date
-            FROM public.students
+            FROM students
             WHERE organization_id=%s AND branch_id=%s {deleted_filter}
             ORDER BY number, student_name
             """,
@@ -3513,7 +3540,7 @@ def get_audit_logs(conn, limit=75):
         rows = conn.execute(
             """
             SELECT id::text AS id, entity_type, entity_id, action, actor_email, summary, created_at
-            FROM public.audit_logs
+            FROM audit_logs
             WHERE (organization_id=%s AND branch_id=%s) OR organization_id IS NULL
             ORDER BY created_at DESC
             LIMIT %s
@@ -3549,14 +3576,14 @@ def production_readiness(conn):
         "audit_logs", "student_schedules", "staff_members", "staff_schedules", "staff_shift_punches",
     ]
     if PG_MODE:
-        org_count = conn.execute("SELECT count(*) AS c FROM public.organizations").fetchone()["c"]
+        org_count = conn.execute("SELECT count(*) AS c FROM organizations").fetchone()["c"]
         checks["organization_count"] = int(org_count or 0)
         checks["organization_safe"] = bool(SMP_ORGANIZATION_ID or org_count <= 1)
         rows = conn.execute(
             """
             SELECT table_name
             FROM information_schema.tables
-            WHERE table_schema='public'
+            WHERE table_schema=current_schema()
             """
         ).fetchall()
         existing = {row["table_name"] for row in rows}
@@ -3586,7 +3613,7 @@ def get_payments(conn):
         rows = conn.execute(
             """
             SELECT student_id::text AS student_id, month_label, amount
-            FROM public.payments
+            FROM payments
             WHERE organization_id=%s AND branch_id=%s
             """,
             (current_org_id(conn), branch_id),
@@ -3608,8 +3635,8 @@ def get_status_changes(conn):
             SELECT c.id::text AS id, c.student_id::text AS student_id, c.previous_status,
                    c.new_status, c.changed_at, c.changed_month, c.change_date, c.notes,
                    s.number, s.student_name, s.parent_guardian, s.subjects, s.std_monthly_fee
-            FROM public.student_status_changes c
-            JOIN public.students s ON s.id=c.student_id AND s.organization_id=c.organization_id AND s.branch_id=c.branch_id
+            FROM student_status_changes c
+            JOIN students s ON s.id=c.student_id AND s.organization_id=c.organization_id AND s.branch_id=c.branch_id
             WHERE c.organization_id=%s AND c.branch_id=%s
             ORDER BY c.changed_at DESC
             """,
@@ -3652,7 +3679,7 @@ def record_status_change(conn, student_id, old_status, new_status, notes="", *, 
     if PG_MODE:
         conn.execute(
             """
-            INSERT INTO public.student_status_changes(
+            INSERT INTO student_status_changes(
                 organization_id, branch_id, student_id, previous_status, new_status, changed_at, changed_month, change_date, notes
             ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
             """,
@@ -3692,7 +3719,7 @@ def apply_due_status_changes():
     with db() as conn:
         if not PG_MODE:
             conn.execute("BEGIN IMMEDIATE")
-        table = "public.students" if PG_MODE else "students"
+        table = "students" if PG_MODE else "students"
         lock = "FOR UPDATE" if PG_MODE else ""
         branch_id = current_branch_id(conn)
         zone = centre_timezone(conn, branch_id)
@@ -3757,7 +3784,7 @@ def get_staff_members(conn):
             """
             SELECT id::text AS id, staff_name, role_title, subject, phone, email, hourly_rate,
                    pin, active, notes, created_at, updated_at
-            FROM public.staff_members
+            FROM staff_members
             WHERE organization_id=%s
             ORDER BY active DESC, staff_name
             """,
@@ -3775,7 +3802,7 @@ def get_staff_schedules(conn):
             """
             SELECT id::text AS id, staff_id::text AS staff_id, weekday, shift_type, start_time,
                    end_time, location, notes, published, updated_at
-            FROM public.staff_schedules
+            FROM staff_schedules
             WHERE organization_id=%s
             ORDER BY staff_id, weekday
             """,
@@ -3794,8 +3821,8 @@ def get_staff_punches(conn):
             SELECT p.id::text AS id, p.staff_id::text AS staff_id, p.punch_date, p.clock_in,
                    p.clock_out, p.duration_hours, p.source, p.notes, p.created_at,
                    s.staff_name, s.role_title
-            FROM public.staff_shift_punches p
-            JOIN public.staff_members s ON s.id=p.staff_id AND s.organization_id=p.organization_id
+            FROM staff_shift_punches p
+            JOIN staff_members s ON s.id=p.staff_id AND s.organization_id=p.organization_id
             WHERE p.organization_id=%s
             ORDER BY p.punch_date DESC, p.created_at DESC
             LIMIT 200
@@ -3846,7 +3873,7 @@ def save_staff_member(conn, data, staff_id=None):
         if staff_id:
             conn.execute(
                 """
-                UPDATE public.staff_members
+                UPDATE staff_members
                 SET staff_name=%s, role_title=%s, subject=%s, phone=%s, email=%s,
                     hourly_rate=%s, pin=%s, active=%s, notes=%s, updated_at=now()
                 WHERE id=%s AND organization_id=%s
@@ -3856,7 +3883,7 @@ def save_staff_member(conn, data, staff_id=None):
             return staff_id
         row = conn.execute(
             """
-            INSERT INTO public.staff_members(organization_id, staff_name, role_title, subject, phone, email, hourly_rate, pin, active, notes)
+            INSERT INTO staff_members(organization_id, staff_name, role_title, subject, phone, email, hourly_rate, pin, active, notes)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING id::text AS id
             """,
@@ -3901,7 +3928,7 @@ def save_staff_schedule(conn, data):
     if PG_MODE:
         conn.execute(
             """
-            INSERT INTO public.staff_schedules(organization_id, staff_id, weekday, shift_type, start_time, end_time, location, notes, published)
+            INSERT INTO staff_schedules(organization_id, staff_id, weekday, shift_type, start_time, end_time, location, notes, published)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT(staff_id, weekday)
             DO UPDATE SET shift_type=excluded.shift_type, start_time=excluded.start_time,
@@ -3938,7 +3965,7 @@ def save_staff_punch(conn, data):
     if PG_MODE:
         row = conn.execute(
             """
-            INSERT INTO public.staff_shift_punches(organization_id, staff_id, punch_date, clock_in, clock_out, duration_hours, source, notes)
+            INSERT INTO staff_shift_punches(organization_id, staff_id, punch_date, clock_in, clock_out, duration_hours, source, notes)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING id::text AS id
             """,
@@ -4007,7 +4034,7 @@ def seed_demo_data(conn, actor_email="system"):
             existing = conn.execute(
                 """
                 SELECT id::text AS id
-                FROM public.students
+                FROM students
                 WHERE organization_id=%s AND lower(student_name)=lower(%s) AND lower(parent_guardian)=lower(%s)
                 """,
                 (current_org_id(conn), student["student_name"], student["parent_guardian"]),
@@ -4042,7 +4069,7 @@ def seed_demo_data(conn, actor_email="system"):
         if PG_MODE:
             conn.execute(
                 """
-                INSERT INTO public.payer_aliases(organization_id, student_id, alias, source)
+                INSERT INTO payer_aliases(organization_id, student_id, alias, source)
                 VALUES (%s,%s,%s,'demo seed')
                 ON CONFLICT(student_id, alias) DO NOTHING
                 """,
@@ -4062,7 +4089,7 @@ def seed_demo_data(conn, actor_email="system"):
     for staff in demo_staff:
         if PG_MODE:
             existing = conn.execute(
-                "SELECT id::text AS id FROM public.staff_members WHERE organization_id=%s AND lower(email)=lower(%s)",
+                "SELECT id::text AS id FROM staff_members WHERE organization_id=%s AND lower(email)=lower(%s)",
                 (current_org_id(conn), staff["email"]),
             ).fetchone()
         else:
@@ -4123,7 +4150,7 @@ def pending_pad_payments(conn, rows=None):
     month = month_label(datetime.now(centre_timezone(conn, branch_id)))
     if month not in MONTHS:
         return {"month": month, "amounts": {}}
-    table = "public.audit_logs" if PG_MODE else "audit_logs"
+    table = "audit_logs" if PG_MODE else "audit_logs"
     scope = "organization_id=? AND " if PG_MODE else ""
     params = (current_org_id(conn), branch_id) if PG_MODE else (branch_id,)
     declined = {
@@ -4240,7 +4267,7 @@ def insert_student_record(conn, student, number, actor_email="system"):
         org_id = current_org_id(conn)
         row = conn.execute(
             """
-            INSERT INTO public.students (
+            INSERT INTO students (
                 organization_id, branch_id, number, student_name, parent_guardian, status, enrol_date, subjects, rate_type,
                 std_monthly_fee, payment_method, phone, email, siblings, notes, last_modification
             ) VALUES (%s,%s,%s,%s,%s,%s,NULLIF(%s,'')::date,%s,%s,%s,%s,%s,%s,%s,%s,%s)
@@ -4270,7 +4297,7 @@ def insert_student_record(conn, student, number, actor_email="system"):
         execute_many(
             conn,
             """
-            INSERT INTO public.payments(organization_id, branch_id, student_id, month_label, amount)
+            INSERT INTO payments(organization_id, branch_id, student_id, month_label, amount)
             VALUES (?,?,?,?,0)
             ON CONFLICT(student_id, month_label) DO NOTHING
             """,
@@ -4334,7 +4361,7 @@ def attendance_scope(conn, branch_id):
 
 def centre_timezone(conn, branch_id):
     has_table = (
-        execute(conn, "SELECT to_regclass('public.attendance_config') AS tbl").fetchone()["tbl"] is not None
+        execute(conn, "SELECT to_regclass('attendance_config') AS tbl").fetchone()["tbl"] is not None
         if PG_MODE
         else execute(conn, "SELECT name FROM sqlite_master WHERE type='table' AND name='attendance_config'").fetchone() is not None
     )
@@ -4365,13 +4392,16 @@ def attendance_maintenance(stop):
                 conn.commit()
         except Exception:
             import traceback
-            traceback.print_exc()
+            if centre_connection is None:
+                traceback.print_exc()
+            else:
+                print("Centre operation failed", file=sys.stderr)
         stop.wait(60)
 
 
 def next_student_number(conn):
     if PG_MODE:
-        row = conn.execute("SELECT COALESCE(MAX(number),0)+1 AS n FROM public.students WHERE organization_id=%s", (current_org_id(conn),)).fetchone()
+        row = conn.execute("SELECT COALESCE(MAX(number),0)+1 AS n FROM students WHERE organization_id=%s", (current_org_id(conn),)).fetchone()
     else:
         row = conn.execute("SELECT COALESCE(MAX(number),0)+1 AS n FROM students").fetchone()
     return int(row["n"] or 1)
@@ -4384,7 +4414,7 @@ def update_payment_amount(conn, student_id, month_label, amount, source="manual"
     if PG_MODE:
         result = conn.execute(
             f"""
-            INSERT INTO public.payments(organization_id, branch_id, student_id, month_label, amount, payment_verified, payment_source)
+            INSERT INTO payments(organization_id, branch_id, student_id, month_label, amount, payment_verified, payment_source)
             VALUES (%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT(student_id, month_label)
             DO UPDATE SET amount=excluded.amount, payment_verified=excluded.payment_verified,
@@ -4426,9 +4456,9 @@ def ensure_pg_defaults():
         ensure_staff_tables(conn)
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.monthly_expenses (
+            CREATE TABLE IF NOT EXISTS monthly_expenses (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
+                organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
                 month_label VARCHAR(10) NOT NULL,
                 rent_expense NUMERIC(10, 2) DEFAULT 0.00,
                 royalty_expense NUMERIC(10, 2) DEFAULT 0.00,
@@ -4441,14 +4471,14 @@ def ensure_pg_defaults():
             );
             """
         )
-        conn.execute("ALTER TABLE public.monthly_expenses ADD COLUMN IF NOT EXISTS utilities_expense NUMERIC(10, 2) DEFAULT 0.00")
-        conn.execute("ALTER TABLE public.organizations ADD COLUMN IF NOT EXISTS operating_start time DEFAULT '15:00'")
-        conn.execute("ALTER TABLE public.organizations ADD COLUMN IF NOT EXISTS operating_end time DEFAULT '20:00'")
-        conn.execute("ALTER TABLE public.organizations ADD COLUMN IF NOT EXISTS support_email text DEFAULT 'support@smp.edu'")
+        conn.execute("ALTER TABLE monthly_expenses ADD COLUMN IF NOT EXISTS utilities_expense NUMERIC(10, 2) DEFAULT 0.00")
+        conn.execute("ALTER TABLE organizations ADD COLUMN IF NOT EXISTS operating_start time DEFAULT '15:00'")
+        conn.execute("ALTER TABLE organizations ADD COLUMN IF NOT EXISTS operating_end time DEFAULT '20:00'")
+        conn.execute("ALTER TABLE organizations ADD COLUMN IF NOT EXISTS support_email text DEFAULT 'support@smp.edu'")
         for subject in ["Math", "English"]:
             conn.execute(
                 """
-                INSERT INTO public.rates(organization_id, subject, rate_type, monthly_fee, description)
+                INSERT INTO rates(organization_id, subject, rate_type, monthly_fee, description)
                 VALUES (%s,%s,'R',165,'Default starter rate')
                 ON CONFLICT(organization_id, subject, rate_type) DO NOTHING
                 """,
@@ -4456,7 +4486,7 @@ def ensure_pg_defaults():
             )
         conn.execute(
             """
-            INSERT INTO public.discount_codes(organization_id, code, description, percent_off, amount_off, active)
+            INSERT INTO discount_codes(organization_id, code, description, percent_off, amount_off, active)
             VALUES (%s,'WELCOME14','Example admin-provided launch discount',10,0,true)
             ON CONFLICT(organization_id, code) DO NOTHING
             """,
@@ -4466,6 +4496,9 @@ def ensure_pg_defaults():
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_error(405)
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
@@ -4594,7 +4627,10 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception as e:
             import traceback
             print("verify_jwt failed:", e)
-            traceback.print_exc()
+            if centre_connection is None:
+                traceback.print_exc()
+            else:
+                print("Centre operation failed", file=sys.stderr)
             return None
 
     def require_staffbase_auth(self):
@@ -4619,7 +4655,7 @@ class Handler(SimpleHTTPRequestHandler):
             return False
         with db() as conn:
             if PG_MODE:
-                row = conn.execute("SELECT role FROM public.staff_members WHERE id=%s", (self.staff_id,)).fetchone()
+                row = conn.execute("SELECT role FROM staff_members WHERE id=%s", (self.staff_id,)).fetchone()
             else:
                 row = conn.execute("SELECT role, role_title FROM staff_members WHERE id=?", (int(self.staff_id),)).fetchone()
             if not row:
@@ -4750,7 +4786,7 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/staff":
             with db() as conn:
                 if PG_MODE:
-                    rows = conn.execute("SELECT id::text as id, staff_name, role_title, subject, email, pin, active, notes, role, avatar_initials, avatar_color FROM public.staff_members ORDER BY id").fetchall()
+                    rows = conn.execute("SELECT id::text as id, staff_name, role_title, subject, email, pin, active, notes, role, avatar_initials, avatar_color FROM staff_members ORDER BY id").fetchall()
                 else:
                     rows = conn.execute("SELECT id, staff_name, role_title, subject, email, pin, active, notes, role, avatar_initials, avatar_color FROM staff_members ORDER BY id").fetchall()
                 res = []
@@ -4774,7 +4810,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return True
             with db() as conn:
                 if PG_MODE:
-                    row = conn.execute("SELECT expo_push_token FROM public.staff_members WHERE id=%s", (self.staff_id,)).fetchone()
+                    row = conn.execute("SELECT expo_push_token FROM staff_members WHERE id=%s", (self.staff_id,)).fetchone()
                 else:
                     row = conn.execute("SELECT expo_push_token FROM staff_members WHERE id=?", (int(self.staff_id),)).fetchone()
                 has_token = bool(row and rowdict(row).get("expo_push_token"))
@@ -4793,7 +4829,7 @@ class Handler(SimpleHTTPRequestHandler):
             with db() as conn:
                 today = datetime.now().strftime("%Y-%m-%d")
                 if PG_MODE:
-                    row = conn.execute("SELECT * FROM public.staff_shift_punches WHERE staff_id=%s AND punch_date=%s LIMIT 1", (self.staff_id, today)).fetchone()
+                    row = conn.execute("SELECT * FROM staff_shift_punches WHERE staff_id=%s AND punch_date=%s LIMIT 1", (self.staff_id, today)).fetchone()
                 else:
                     row = conn.execute("SELECT * FROM staff_shift_punches WHERE staff_id=? AND punch_date=? LIMIT 1", (int(self.staff_id), today)).fetchone()
                 self.send_json(build_clock_status(row))
@@ -4814,9 +4850,9 @@ class Handler(SimpleHTTPRequestHandler):
             offset = (page - 1) * limit
             with db() as conn:
                 if PG_MODE:
-                    rows = conn.execute("SELECT * FROM public.staff_shift_punches WHERE staff_id=%s ORDER BY punch_date DESC LIMIT %s OFFSET %s", (self.staff_id, limit, offset)).fetchall()
-                    total_row = conn.execute("SELECT count(*) as count FROM public.staff_shift_punches WHERE staff_id=%s", (self.staff_id,)).fetchone()
-                    all_completed = conn.execute("SELECT clock_in, clock_out FROM public.staff_shift_punches WHERE staff_id=%s AND clock_in IS NOT NULL AND clock_out IS NOT NULL", (self.staff_id,)).fetchall()
+                    rows = conn.execute("SELECT * FROM staff_shift_punches WHERE staff_id=%s ORDER BY punch_date DESC LIMIT %s OFFSET %s", (self.staff_id, limit, offset)).fetchall()
+                    total_row = conn.execute("SELECT count(*) as count FROM staff_shift_punches WHERE staff_id=%s", (self.staff_id,)).fetchone()
+                    all_completed = conn.execute("SELECT clock_in, clock_out FROM staff_shift_punches WHERE staff_id=%s AND clock_in IS NOT NULL AND clock_out IS NOT NULL", (self.staff_id,)).fetchall()
                 else:
                     rows = conn.execute("SELECT * FROM staff_shift_punches WHERE staff_id=? ORDER BY punch_date DESC LIMIT ? OFFSET ?", (int(self.staff_id), limit, offset)).fetchall()
                     total_row = conn.execute("SELECT count(*) as count FROM staff_shift_punches WHERE staff_id=?", (int(self.staff_id),)).fetchone()
@@ -4883,7 +4919,7 @@ class Handler(SimpleHTTPRequestHandler):
             week_start = get_monday_of_current_week()
             with db() as conn:
                 if PG_MODE:
-                    rows = conn.execute("SELECT * FROM public.staff_schedules WHERE staff_id=%s AND week_start=%s", (self.staff_id, week_start)).fetchall()
+                    rows = conn.execute("SELECT * FROM staff_schedules WHERE staff_id=%s AND week_start=%s", (self.staff_id, week_start)).fetchall()
                 else:
                     rows = conn.execute("SELECT * FROM staff_schedules WHERE staff_id=? AND week_start=?", (int(self.staff_id), week_start)).fetchall()
                 rows = scheduler_published_rows(conn, week_start, rows, self.staff_id)
@@ -4913,7 +4949,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return True
             with db() as conn:
                 if PG_MODE:
-                    rows = conn.execute("SELECT * FROM public.time_off_requests WHERE staff_id=%s ORDER BY submitted_at DESC", (self.staff_id,)).fetchall()
+                    rows = conn.execute("SELECT * FROM time_off_requests WHERE staff_id=%s ORDER BY submitted_at DESC", (self.staff_id,)).fetchall()
                 else:
                     rows = conn.execute("SELECT * FROM time_off_requests WHERE staff_id=? ORDER BY submitted_at DESC", (int(self.staff_id),)).fetchall()
                 items = []
@@ -4941,7 +4977,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return True
             with db() as conn:
                 if PG_MODE:
-                    rows = conn.execute("SELECT s.*, m.staff_name FROM public.shift_swap_requests s JOIN public.staff_members m ON s.requester_id = m.id ORDER BY s.posted_at DESC").fetchall()
+                    rows = conn.execute("SELECT s.*, m.staff_name FROM shift_swap_requests s JOIN staff_members m ON s.requester_id = m.id ORDER BY s.posted_at DESC").fetchall()
                 else:
                     rows = conn.execute("SELECT s.*, m.staff_name FROM shift_swap_requests s JOIN staff_members m ON s.requester_id = m.id ORDER BY s.posted_at DESC").fetchall()
                 items = []
@@ -4974,8 +5010,8 @@ class Handler(SimpleHTTPRequestHandler):
             today = datetime.now().strftime("%Y-%m-%d")
             with db() as conn:
                 if PG_MODE:
-                    members = conn.execute("SELECT id::text as id, staff_name, role_title, subject, email, role, avatar_initials, avatar_color, expo_push_token FROM public.staff_members ORDER BY staff_name").fetchall()
-                    punches = conn.execute("SELECT * FROM public.staff_shift_punches WHERE punch_date=%s", (today,)).fetchall()
+                    members = conn.execute("SELECT id::text as id, staff_name, role_title, subject, email, role, avatar_initials, avatar_color, expo_push_token FROM staff_members ORDER BY staff_name").fetchall()
+                    punches = conn.execute("SELECT * FROM staff_shift_punches WHERE punch_date=%s", (today,)).fetchall()
                 else:
                     members = conn.execute("SELECT id, staff_name, role_title, subject, email, role, avatar_initials, avatar_color, expo_push_token FROM staff_members ORDER BY staff_name").fetchall()
                     punches = conn.execute("SELECT * FROM staff_shift_punches WHERE punch_date=?", (today,)).fetchall()
@@ -5016,8 +5052,8 @@ class Handler(SimpleHTTPRequestHandler):
             offset = (page - 1) * limit
             with db() as conn:
                 if PG_MODE:
-                    rows = conn.execute("SELECT * FROM public.staff_shift_punches WHERE staff_id=%s ORDER BY punch_date DESC LIMIT %s OFFSET %s", (target_staff_id, limit, offset)).fetchall()
-                    total_row = conn.execute("SELECT count(*) as count FROM public.staff_shift_punches WHERE staff_id=%s", (target_staff_id,)).fetchone()
+                    rows = conn.execute("SELECT * FROM staff_shift_punches WHERE staff_id=%s ORDER BY punch_date DESC LIMIT %s OFFSET %s", (target_staff_id, limit, offset)).fetchall()
+                    total_row = conn.execute("SELECT count(*) as count FROM staff_shift_punches WHERE staff_id=%s", (target_staff_id,)).fetchone()
                 else:
                     rows = conn.execute("SELECT * FROM staff_shift_punches WHERE staff_id=? ORDER BY punch_date DESC LIMIT ? OFFSET ?", (int(target_staff_id), limit, offset)).fetchall()
                     total_row = conn.execute("SELECT count(*) as count FROM staff_shift_punches WHERE staff_id=?", (int(target_staff_id),)).fetchone()
@@ -5059,7 +5095,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return True
             with db() as conn:
                 if PG_MODE:
-                    rows = conn.execute("SELECT r.*, m.staff_name FROM public.time_off_requests r JOIN public.staff_members m ON r.staff_id=m.id ORDER BY r.submitted_at DESC").fetchall()
+                    rows = conn.execute("SELECT r.*, m.staff_name FROM time_off_requests r JOIN staff_members m ON r.staff_id=m.id ORDER BY r.submitted_at DESC").fetchall()
                 else:
                     rows = conn.execute("SELECT r.*, m.staff_name FROM time_off_requests r JOIN staff_members m ON r.staff_id=m.id ORDER BY r.submitted_at DESC").fetchall()
                 items = []
@@ -5085,8 +5121,8 @@ class Handler(SimpleHTTPRequestHandler):
             week_start = get_monday_of_current_week()
             with db() as conn:
                 if PG_MODE:
-                    staff = conn.execute("SELECT id::text as id, staff_name, avatar_initials, avatar_color FROM public.staff_members WHERE active=true ORDER BY staff_name").fetchall()
-                    shifts = conn.execute("SELECT * FROM public.staff_schedules WHERE week_start=%s", (week_start,)).fetchall()
+                    staff = conn.execute("SELECT id::text as id, staff_name, avatar_initials, avatar_color FROM staff_members WHERE active=true ORDER BY staff_name").fetchall()
+                    shifts = conn.execute("SELECT * FROM staff_schedules WHERE week_start=%s", (week_start,)).fetchall()
                 else:
                     staff = conn.execute("SELECT id, staff_name, avatar_initials, avatar_color FROM staff_members WHERE active=1 ORDER BY staff_name").fetchall()
                     shifts = conn.execute("SELECT * FROM staff_schedules WHERE week_start=?", (week_start,)).fetchall()
@@ -5130,7 +5166,7 @@ class Handler(SimpleHTTPRequestHandler):
             
             with db() as conn:
                 if PG_MODE:
-                    request = conn.execute("SELECT * FROM public.time_off_requests WHERE approval_token=%s LIMIT 1", (token,)).fetchone()
+                    request = conn.execute("SELECT * FROM time_off_requests WHERE approval_token=%s LIMIT 1", (token,)).fetchone()
                 else:
                     request = conn.execute("SELECT * FROM time_off_requests WHERE approval_token=? LIMIT 1", (token,)).fetchone()
                 
@@ -5147,8 +5183,8 @@ class Handler(SimpleHTTPRequestHandler):
                 today_time = datetime.now().isoformat()
                 
                 if PG_MODE:
-                    conn.execute("UPDATE public.time_off_requests SET status=%s, decided_at=%s, approval_token=NULL WHERE id=%s", (new_status, today_time, rd["id"]))
-                    staff_row = conn.execute("SELECT staff_name, email FROM public.staff_members WHERE id=%s", (rd["staff_id"],)).fetchone()
+                    conn.execute("UPDATE time_off_requests SET status=%s, decided_at=%s, approval_token=NULL WHERE id=%s", (new_status, today_time, rd["id"]))
+                    staff_row = conn.execute("SELECT staff_name, email FROM staff_members WHERE id=%s", (rd["staff_id"],)).fetchone()
                 else:
                     conn.execute("UPDATE time_off_requests SET status=?, decided_at=?, approval_token=NULL WHERE id=?", (new_status, today_time, rd["id"]))
                     staff_row = conn.execute("SELECT staff_name, email FROM staff_members WHERE id=?", (rd["staff_id"],)).fetchone()
@@ -5232,7 +5268,7 @@ class Handler(SimpleHTTPRequestHandler):
                         dashboard_month = settings.get("current_month", "May-26")
                     if PG_MODE:
                         org_id = current_org_id(conn)
-                        rates = [rowdict(row) for row in conn.execute("SELECT id::text AS id, subject, rate_type, monthly_fee, description FROM public.rates WHERE organization_id=%s ORDER BY subject, rate_type", (org_id,)).fetchall()]
+                        rates = [rowdict(row) for row in conn.execute("SELECT id::text AS id, subject, rate_type, monthly_fee, description FROM rates WHERE organization_id=%s ORDER BY subject, rate_type", (org_id,)).fetchall()]
                         users = list_app_users(conn)
                         subscriptions = [
                             {
@@ -5245,9 +5281,9 @@ class Handler(SimpleHTTPRequestHandler):
                                 "stripe_subscription_id": "",
                             }
                         ]
-                        discount_codes = [rowdict(row) for row in conn.execute("SELECT id::text AS id, code, description, percent_off, amount_off, active, created_at FROM public.discount_codes WHERE organization_id=%s OR organization_id IS NULL ORDER BY active DESC, code", (org_id,)).fetchall()]
-                        payer_aliases = [rowdict(row) for row in conn.execute("SELECT id::text AS id, student_id::text AS student_id, alias, source, created_at FROM public.payer_aliases WHERE organization_id=%s ORDER BY alias", (org_id,)).fetchall()]
-                        expenses = [rowdict(row) for row in conn.execute("SELECT id::text AS id, month_label, rent_expense, royalty_expense, utilities_expense, misc_expense, misc_details FROM public.monthly_expenses WHERE organization_id=%s ORDER BY month_label", (org_id,)).fetchall()]
+                        discount_codes = [rowdict(row) for row in conn.execute("SELECT id::text AS id, code, description, percent_off, amount_off, active, created_at FROM discount_codes WHERE organization_id=%s OR organization_id IS NULL ORDER BY active DESC, code", (org_id,)).fetchall()]
+                        payer_aliases = [rowdict(row) for row in conn.execute("SELECT id::text AS id, student_id::text AS student_id, alias, source, created_at FROM payer_aliases WHERE organization_id=%s ORDER BY alias", (org_id,)).fetchall()]
+                        expenses = [rowdict(row) for row in conn.execute("SELECT id::text AS id, month_label, rent_expense, royalty_expense, utilities_expense, misc_expense, misc_details FROM monthly_expenses WHERE organization_id=%s ORDER BY month_label", (org_id,)).fetchall()]
                         backups = []
                     else:
                         rates = [rowdict(row) for row in conn.execute("SELECT * FROM rates ORDER BY subject, rate_type")]
@@ -5257,7 +5293,7 @@ class Handler(SimpleHTTPRequestHandler):
                         payer_aliases = [rowdict(row) for row in conn.execute("SELECT * FROM payer_aliases ORDER BY alias")]
                         expenses = [rowdict(row) for row in conn.execute("SELECT id, month_label, rent_expense, royalty_expense, utilities_expense, misc_expense, misc_details FROM monthly_expenses ORDER BY month_label").fetchall()]
                         backups = list_backups()
-                    can_access_staff = self.require_permission("manage_staff", send_error=False)
+                    can_access_staff = centre_connection is None and self.require_permission("manage_staff", send_error=False)
                     fee_rows = fee_tracker(conn)
                     payload = {
                             "students": get_students(conn, include_deleted=True),
@@ -5287,8 +5323,10 @@ class Handler(SimpleHTTPRequestHandler):
                     self.send_json(payload)
             except Exception as e:
                 import traceback
-                print(f"Bootstrap failed: {e}", file=sys.stderr)
-                traceback.print_exc()
+                if centre_connection is None:
+                    traceback.print_exc()
+                else:
+                    print("Centre operation failed", file=sys.stderr)
                 self.send_json({"ok": False, "error": f"Bootstrap failed: {e}"}, 500)
             return
         if parsed.path == "/api/expenses":
@@ -5297,7 +5335,7 @@ class Handler(SimpleHTTPRequestHandler):
             with db() as conn:
                 if PG_MODE:
                     org_id = current_org_id(conn)
-                    rows = conn.execute("SELECT id::text AS id, month_label, rent_expense, royalty_expense, utilities_expense, misc_expense, misc_details FROM public.monthly_expenses WHERE organization_id=%s ORDER BY month_label", (org_id,)).fetchall()
+                    rows = conn.execute("SELECT id::text AS id, month_label, rent_expense, royalty_expense, utilities_expense, misc_expense, misc_details FROM monthly_expenses WHERE organization_id=%s ORDER BY month_label", (org_id,)).fetchall()
                 else:
                     rows = conn.execute("SELECT id, month_label, rent_expense, royalty_expense, utilities_expense, misc_expense, misc_details FROM monthly_expenses ORDER BY month_label").fetchall()
                 self.send_json([rowdict(row) for row in rows])
@@ -5322,6 +5360,10 @@ class Handler(SimpleHTTPRequestHandler):
                 headers, rows = fee_export_rows(conn)
                 self.send_csv("smp_fee_tracker.csv", rows, headers)
             return
+        if parsed.path not in {"/","/index.html","/styles.css","/app.js","/student-navigation.js",
+                               "/camera-scanner.js","/attendance-ui.js","/vendor/zxing-library-0.21.3.min.js",
+                               "/staff-scheduler.js","/staff-scheduler.html","/staff-scheduler.css","/staffbase.html"}:
+            return self.send_error(404)
         return super().do_GET()
 
     def handle_scheduling(self, parsed, write):
@@ -5348,15 +5390,14 @@ class Handler(SimpleHTTPRequestHandler):
             payload = self.read_json() if write else {}
             if not isinstance(payload, dict) or (parsed.path not in import_routes and len(json.dumps(payload)) > 100000):
                 raise SchedulingError("Provide a JSON object smaller than 100 KB")
-            import contextlib
-            with contextlib.closing(db()) as conn, conn:
+            with managed_db() as conn:
                 branch = current_branch_id(conn)
                 org = current_org_id(conn)
                 if branch is None:
                     raise SchedulingError("Set up the centre branch first")
                 if PG_MODE:
-                    members = conn.execute("SELECT id::text AS id, staff_name, role, role_title, email, active FROM public.staff_members WHERE branch_id=%s AND organization_id=%s", (branch, org)).fetchall()
-                    leave = conn.execute("SELECT staff_id::text AS staff_id,start_date,end_date FROM public.time_off_requests WHERE organization_id=%s AND status='approved'", (org,)).fetchall()
+                    members = conn.execute("SELECT id::text AS id, staff_name, role, role_title, email, active FROM staff_members WHERE branch_id=%s AND organization_id=%s", (branch, org)).fetchall()
+                    leave = conn.execute("SELECT staff_id::text AS staff_id,start_date,end_date FROM time_off_requests WHERE organization_id=%s AND status='approved'", (org,)).fetchall()
                 else:
                     members = conn.execute("SELECT id,staff_name,role,role_title,email,active FROM staff_members WHERE branch_id=?", (branch,)).fetchall()
                     leave = conn.execute("SELECT staff_id,start_date,end_date FROM time_off_requests WHERE status='approved'").fetchall()
@@ -5401,7 +5442,7 @@ class Handler(SimpleHTTPRequestHandler):
                     active_staff_emails = {str(r["email"] or "").strip().casefold() for r in staff if r["active"]}
                     if PG_MODE:
                         accounts = conn.execute(
-                            "SELECT email, display_name FROM public.app_users WHERE organization_id=%s AND active", (org,)
+                            "SELECT email, display_name FROM app_users WHERE organization_id=%s AND active", (org,)
                         ).fetchall()
                     else:
                         ensure_access_tables(conn)
@@ -5525,7 +5566,10 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"ok": False, "error": str(exc)}, 400)
         except Exception:
             import traceback
-            traceback.print_exc()
+            if centre_connection is None:
+                traceback.print_exc()
+            else:
+                print("Centre operation failed", file=sys.stderr)
             self.send_json({"ok": False, "error": "Schedule could not be saved. Refresh and retry."}, 500)
 
     def handle_attendance(self, parsed, write):
@@ -5589,7 +5633,10 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"ok": False, "error": str(exc)}, 400)
         except Exception:
             import traceback
-            traceback.print_exc()
+            if centre_connection is None:
+                traceback.print_exc()
+            else:
+                print("Centre operation failed", file=sys.stderr)
             self.send_json({"ok": False, "error": "Attendance could not be saved. Refresh and retry with the same scan request."}, 500)
 
     def handle_staff_attendance(self, parsed, write):
@@ -5614,8 +5661,7 @@ class Handler(SimpleHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise StaffAttendanceError("Provide a JSON object")
 
-            import contextlib
-            with contextlib.closing(db()) as conn, conn:
+            with managed_db() as conn:
                 branch = current_branch_id(conn)
                 org = current_org_id(conn)
                 if branch is None:
@@ -5623,7 +5669,7 @@ class Handler(SimpleHTTPRequestHandler):
 
                 if PG_MODE:
                     members = conn.execute(
-                        "SELECT id::text AS id, staff_name, role, role_title, email, pin, pin_hash, active FROM public.staff_members WHERE branch_id=%s AND organization_id=%s",
+                        "SELECT id::text AS id, staff_name, role, role_title, email, pin, pin_hash, active FROM staff_members WHERE branch_id=%s AND organization_id=%s",
                         (branch, org),
                     ).fetchall()
                 else:
@@ -5672,7 +5718,7 @@ class Handler(SimpleHTTPRequestHandler):
                         return
 
                 tz_name = str(centre_timezone(conn, branch))
-                branch_table = "public.branches" if PG_MODE else "branches"
+                branch_table = "branches" if PG_MODE else "branches"
                 branch_row = execute(conn, f"SELECT settings FROM {branch_table} WHERE id=?", (branch,)).fetchone()
                 b_settings = branch_settings_dict(branch_row["settings"]) if branch_row else {}
                 school_cfg = {
@@ -5746,7 +5792,7 @@ class Handler(SimpleHTTPRequestHandler):
                             for key in ("hourlyRate", "regularPay", "overtimePay", "grossPay"):
                                 row.pop(key, None)
                     if can_view_pay:
-                        audit_table = "public.audit_logs" if PG_MODE else "audit_logs"
+                        audit_table = "audit_logs" if PG_MODE else "audit_logs"
                         audit_scope = "organization_id=? AND " if PG_MODE else ""
                         audit_params = (org, branch) if PG_MODE else (branch,)
                         exports = execute(conn, f"""
@@ -5951,7 +5997,10 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"ok": False, "error": str(exc)}, 400)
         except Exception:
             import traceback
-            traceback.print_exc()
+            if centre_connection is None:
+                traceback.print_exc()
+            else:
+                print("Centre operation failed", file=sys.stderr)
             self.send_json({"ok": False, "error": "Staff attendance operation failed. Refresh and retry."}, 500)
 
     def handle_staffbase_post(self, parsed):
@@ -5985,7 +6034,7 @@ class Handler(SimpleHTTPRequestHandler):
             with db() as conn:
                 if PG_MODE:
                     conn.execute(
-                        "INSERT INTO public.app_meta(key, value) VALUES ('teacher_assignments', %s) ON CONFLICT (key) DO UPDATE SET value=%s",
+                        "INSERT INTO app_meta(key, value) VALUES ('teacher_assignments', %s) ON CONFLICT (key) DO UPDATE SET value=%s",
                         (json_str, json_str)
                     )
                 else:
@@ -6006,7 +6055,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return True
             with db() as conn:
                 if PG_MODE:
-                    row = conn.execute("SELECT * FROM public.staff_members WHERE id=%s AND active=true LIMIT 1", (staff_id,)).fetchone()
+                    row = conn.execute("SELECT * FROM staff_members WHERE id=%s AND active=true LIMIT 1", (staff_id,)).fetchone()
                 else:
                     row = conn.execute("SELECT * FROM staff_members WHERE id=? AND active=1 LIMIT 1", (int(staff_id),)).fetchone()
                 if not row:
@@ -6103,7 +6152,7 @@ class Handler(SimpleHTTPRequestHandler):
                     return True
             with db() as conn:
                 if PG_MODE:
-                    row = conn.execute("SELECT * FROM public.staff_members WHERE lower(email)=%s AND active=true LIMIT 1", (email,)).fetchone()
+                    row = conn.execute("SELECT * FROM staff_members WHERE lower(email)=%s AND active=true LIMIT 1", (email,)).fetchone()
                 else:
                     row = conn.execute("SELECT * FROM staff_members WHERE lower(email)=? AND active=1 LIMIT 1", (email,)).fetchone()
                 if not row:
@@ -6152,7 +6201,7 @@ class Handler(SimpleHTTPRequestHandler):
                         continue
                     # Clear current week's shifts for this staff
                     if PG_MODE:
-                        conn.execute("DELETE FROM public.staff_schedules WHERE week_start=%s AND staff_id=%s", (week_start, staff_id_str))
+                        conn.execute("DELETE FROM staff_schedules WHERE week_start=%s AND staff_id=%s", (week_start, staff_id_str))
                     else:
                         conn.execute("DELETE FROM staff_schedules WHERE week_start=? AND staff_id=?", (week_start, int(staff_id_str)))
                     
@@ -6166,7 +6215,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if PG_MODE:
                             conn.execute(
                                 """
-                                INSERT INTO public.staff_schedules(organization_id, staff_id, week_start, weekday, shift_type, start_time, end_time, location, acknowledged)
+                                INSERT INTO staff_schedules(organization_id, staff_id, week_start, weekday, shift_type, start_time, end_time, location, acknowledged)
                                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                                 """,
                                 (current_org_id(conn), staff_id_str, week_start, day, stype, start, end, loc, bool(ack))
@@ -6195,7 +6244,7 @@ class Handler(SimpleHTTPRequestHandler):
                     status = r.get("status")
                     if rid and status:
                         if PG_MODE:
-                            conn.execute("UPDATE public.time_off_requests SET status=%s, decided_at=now() WHERE id=%s", (status, rid))
+                            conn.execute("UPDATE time_off_requests SET status=%s, decided_at=now() WHERE id=%s", (status, rid))
                         else:
                             conn.execute("UPDATE time_off_requests SET status=?, decided_at=CURRENT_TIMESTAMP WHERE id=?", (status, int(rid)))
                 conn.commit()
@@ -6226,20 +6275,20 @@ class Handler(SimpleHTTPRequestHandler):
                         # Desktop-created announcement. Use source_id to prevent duplicates
                         source_id = str(raw_id)
                         if PG_MODE:
-                            exist = conn.execute("SELECT id FROM public.announcements WHERE source_id=%s LIMIT 1", (source_id,)).fetchone()
+                            exist = conn.execute("SELECT id FROM announcements WHERE source_id=%s LIMIT 1", (source_id,)).fetchone()
                         else:
                             exist = conn.execute("SELECT id FROM announcements WHERE source_id=? LIMIT 1", (source_id,)).fetchone()
                         
                         if exist:
                             if PG_MODE:
-                                conn.execute("UPDATE public.announcements SET title=%s, body=%s, priority=%s WHERE id=%s", (title, body, priority, exist["id"]))
+                                conn.execute("UPDATE announcements SET title=%s, body=%s, priority=%s WHERE id=%s", (title, body, priority, exist["id"]))
                             else:
                                 conn.execute("UPDATE announcements SET title=?, body=?, priority=? WHERE id=?", (title, body, priority, exist["id"]))
                         else:
                             if PG_MODE:
                                 conn.execute(
                                     """
-                                    INSERT INTO public.announcements(organization_id, title, body, date, priority, active, source_id)
+                                    INSERT INTO announcements(organization_id, title, body, date, priority, active, source_id)
                                     VALUES (%s,%s,%s,%s,%s,true,%s)
                                     """,
                                     (current_org_id(conn), title, body, today, priority, source_id)
@@ -6255,7 +6304,7 @@ class Handler(SimpleHTTPRequestHandler):
                     elif raw_id > 0:
                         # DB-backed announcements, update in place
                         if PG_MODE:
-                            conn.execute("UPDATE public.announcements SET title=%s, body=%s, priority=%s WHERE id=%s", (title, body, priority, raw_id))
+                            conn.execute("UPDATE announcements SET title=%s, body=%s, priority=%s WHERE id=%s", (title, body, priority, raw_id))
                         else:
                             conn.execute("UPDATE announcements SET title=?, body=?, priority=? WHERE id=?", (title, body, priority, raw_id))
                 conn.commit()
@@ -6295,7 +6344,7 @@ class Handler(SimpleHTTPRequestHandler):
                         claimed_id = int(claimed) if claimed else None
                         
                         if PG_MODE:
-                            conn.execute("UPDATE public.shift_swap_requests SET status=%s, claimed_by_id=%s WHERE id=%s", (status, claimed_id, raw_id))
+                            conn.execute("UPDATE shift_swap_requests SET status=%s, claimed_by_id=%s WHERE id=%s", (status, claimed_id, raw_id))
                         else:
                             conn.execute("UPDATE shift_swap_requests SET status=?, claimed_by_id=? WHERE id=?", (status, claimed_id, raw_id))
                     else:
@@ -6315,7 +6364,7 @@ class Handler(SimpleHTTPRequestHandler):
                         
                         # Dedup check
                         if PG_MODE:
-                            exist = conn.execute("SELECT id FROM public.shift_swap_requests WHERE requester_id=%s AND shift_date=%s LIMIT 1", (requester_id, shift_date)).fetchone()
+                            exist = conn.execute("SELECT id FROM shift_swap_requests WHERE requester_id=%s AND shift_date=%s LIMIT 1", (requester_id, shift_date)).fetchone()
                         else:
                             exist = conn.execute("SELECT id FROM shift_swap_requests WHERE requester_id=? AND shift_date=? LIMIT 1", (requester_id, shift_date)).fetchone()
                         
@@ -6323,7 +6372,7 @@ class Handler(SimpleHTTPRequestHandler):
                             if PG_MODE:
                                 row = conn.execute(
                                     """
-                                    INSERT INTO public.shift_swap_requests(organization_id, requester_id, shift_date, reason, status)
+                                    INSERT INTO shift_swap_requests(organization_id, requester_id, shift_date, reason, status)
                                     VALUES (%s,%s,%s,%s,'open') RETURNING id
                                     """,
                                     (current_org_id(conn), requester_id, shift_date, reason)
@@ -6347,7 +6396,7 @@ class Handler(SimpleHTTPRequestHandler):
                     # Cancel any open/claimed swaps from these requesters that weren't received
                     for req_id in received_requester_ids:
                         if PG_MODE:
-                            active_swaps = conn.execute("SELECT id FROM public.shift_swap_requests WHERE requester_id=%s AND (status='open' OR status='claimed')", (req_id,)).fetchall()
+                            active_swaps = conn.execute("SELECT id FROM shift_swap_requests WHERE requester_id=%s AND (status='open' OR status='claimed')", (req_id,)).fetchall()
                         else:
                             active_swaps = conn.execute("SELECT id FROM shift_swap_requests WHERE requester_id=? AND (status='open' OR status='claimed')", (int(req_id),)).fetchall()
                         
@@ -6355,7 +6404,7 @@ class Handler(SimpleHTTPRequestHandler):
                             sw_id = sw["id"]
                             if sw_id not in received_db_ids:
                                 if PG_MODE:
-                                    conn.execute("UPDATE public.shift_swap_requests SET status='cancelled' WHERE id=%s", (sw_id,))
+                                    conn.execute("UPDATE shift_swap_requests SET status='cancelled' WHERE id=%s", (sw_id,))
                                 else:
                                     conn.execute("UPDATE shift_swap_requests SET status='cancelled' WHERE id=?", (sw_id,))
                 conn.commit()
@@ -6374,7 +6423,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if "name" in changes:
                     changes["name"] = str(changes["name"]).strip()
                 branch = current_branch_id(conn)
-                table = "public.branches" if PG_MODE else "branches"
+                table = "branches" if PG_MODE else "branches"
                 lock = " FOR UPDATE" if PG_MODE else ""
                 if not PG_MODE:
                     conn.execute("BEGIN IMMEDIATE")
@@ -6388,7 +6437,7 @@ class Handler(SimpleHTTPRequestHandler):
                         (json.dumps(values), branch))
                 if PG_MODE and {"email", "operatingStart", "operatingEnd"} & changes.keys():
                     execute(conn, """
-                        UPDATE public.organizations SET support_email=COALESCE(?, support_email),
+                        UPDATE organizations SET support_email=COALESCE(?, support_email),
                             operating_start=COALESCE(?::time, operating_start),
                             operating_end=COALESCE(?::time, operating_end), updated_at=CURRENT_TIMESTAMP
                         WHERE id=?
@@ -6413,7 +6462,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         org_id = current_org_id(conn)
                         conn.execute(
-                            "UPDATE public.organizations SET subjects_offered=%s, updated_at=now() WHERE id=%s",
+                            "UPDATE organizations SET subjects_offered=%s, updated_at=now() WHERE id=%s",
                             (subjects_str, org_id)
                         )
                     else:
@@ -6488,10 +6537,10 @@ class Handler(SimpleHTTPRequestHandler):
                     
                     if PG_MODE:
                         existing = conn.execute(
-                            "SELECT id, clock_in, clock_out FROM public.staff_shift_punches WHERE staff_id=%s AND punch_date=%s LIMIT 1",
+                            "SELECT id, clock_in, clock_out FROM staff_shift_punches WHERE staff_id=%s AND punch_date=%s LIMIT 1",
                             (staff_id_str, today)
                         ).fetchone()
-                        role_row = conn.execute("SELECT role FROM public.staff_members WHERE id=%s", (staff_id_str,)).fetchone()
+                        role_row = conn.execute("SELECT role FROM staff_members WHERE id=%s", (staff_id_str,)).fetchone()
                     else:
                         existing = conn.execute(
                             "SELECT id, clock_in, clock_out FROM staff_shift_punches WHERE staff_id=? AND punch_date=? LIMIT 1",
@@ -6520,7 +6569,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if PG_MODE:
                             conn.execute(
                                 """
-                                UPDATE public.staff_shift_punches
+                                UPDATE staff_shift_punches
                                 SET clock_in=%s, clock_out=%s, duration_hours=%s, notes=%s, updated_at=now()
                                 WHERE id=%s
                                 """,
@@ -6539,7 +6588,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if PG_MODE:
                             conn.execute(
                                 """
-                                INSERT INTO public.staff_shift_punches (organization_id, staff_id, punch_date, clock_in, clock_out, duration_hours, source, notes)
+                                INSERT INTO staff_shift_punches (organization_id, staff_id, punch_date, clock_in, clock_out, duration_hours, source, notes)
                                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                                 """,
                                 (org_id, staff_id_str, today, cin, cout, duration, "mobile", "GPS Verified" if gps_ok else "Location Override")
@@ -6585,7 +6634,7 @@ class Handler(SimpleHTTPRequestHandler):
                     branch_id = current_branch_id(conn)
                     if PG_MODE:
                         dup = conn.execute(
-                            "SELECT id FROM public.staff_members WHERE organization_id=%s AND branch_id=%s AND LOWER(email)=LOWER(%s) AND id<>%s",
+                            "SELECT id FROM staff_members WHERE organization_id=%s AND branch_id=%s AND LOWER(email)=LOWER(%s) AND id<>%s",
                             (current_org_id(conn), branch_id, email, ex["id"]),
                         ).fetchone()
                     else:
@@ -6696,7 +6745,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if PG_MODE:
                     org_id = current_org_id(conn)
                     dup = conn.execute(
-                        "SELECT id FROM public.staff_members WHERE organization_id=%s AND branch_id=%s AND LOWER(email)=LOWER(%s)",
+                        "SELECT id FROM staff_members WHERE organization_id=%s AND branch_id=%s AND LOWER(email)=LOWER(%s)",
                         (org_id, branch_id, email),
                     ).fetchone()
                     if dup:
@@ -6704,7 +6753,7 @@ class Handler(SimpleHTTPRequestHandler):
                         return True
                     created_row = conn.execute(
                         """
-                        INSERT INTO public.staff_members(organization_id, branch_id, staff_name, role_title, subject, phone, hourly_rate, email, pin, pin_hash, password_hash, role, avatar_initials, avatar_color, active)
+                        INSERT INTO staff_members(organization_id, branch_id, staff_name, role_title, subject, phone, hourly_rate, email, pin, pin_hash, password_hash, role, avatar_initials, avatar_color, active)
                         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,true)
                         RETURNING id, staff_name, email, role, subject, role_title, phone, hourly_rate, pin, pin_hash, active
                         """,
@@ -6763,7 +6812,7 @@ class Handler(SimpleHTTPRequestHandler):
                 # Check if current user is manager/admin
                 is_manager = False
                 if PG_MODE:
-                    u_row = conn.execute("SELECT role, role_title FROM public.staff_members WHERE id=%s", (self.staff_id,)).fetchone()
+                    u_row = conn.execute("SELECT role, role_title FROM staff_members WHERE id=%s", (self.staff_id,)).fetchone()
                 else:
                     u_row = conn.execute("SELECT role, role_title FROM staff_members WHERE id=?", (int(self.staff_id),)).fetchone()
                 if u_row:
@@ -6777,7 +6826,7 @@ class Handler(SimpleHTTPRequestHandler):
                     target_staff_id = str(payload_staff_id)
                 
                 if PG_MODE:
-                    existing = conn.execute("SELECT * FROM public.staff_shift_punches WHERE staff_id=%s AND punch_date=%s LIMIT 1", (target_staff_id, today)).fetchone()
+                    existing = conn.execute("SELECT * FROM staff_shift_punches WHERE staff_id=%s AND punch_date=%s LIMIT 1", (target_staff_id, today)).fetchone()
                 else:
                     existing = conn.execute("SELECT * FROM staff_shift_punches WHERE staff_id=? AND punch_date=? LIMIT 1", (int(target_staff_id), today)).fetchone()
                 
@@ -6788,7 +6837,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         row = conn.execute(
                             """
-                            INSERT INTO public.staff_shift_punches(organization_id, staff_id, clock_in, gps_ok, punch_date)
+                            INSERT INTO staff_shift_punches(organization_id, staff_id, clock_in, gps_ok, punch_date)
                             VALUES (%s,%s,%s,%s,%s) RETURNING *
                             """,
                             (current_org_id(conn), target_staff_id, now_iso, gps_ok, today)
@@ -6820,7 +6869,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if PG_MODE:
                             row = conn.execute(
                                 """
-                                UPDATE public.staff_shift_punches
+                                UPDATE staff_shift_punches
                                 SET clock_out=%s, gps_ok=%s, duration_hours=%s, updated_at=now()
                                 WHERE id=%s RETURNING *
                                 """,
@@ -6843,7 +6892,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if PG_MODE:
                             row = conn.execute(
                                 """
-                                INSERT INTO public.staff_shift_punches(organization_id, staff_id, clock_out, gps_ok, punch_date)
+                                INSERT INTO staff_shift_punches(organization_id, staff_id, clock_out, gps_ok, punch_date)
                                 VALUES (%s,%s,%s,%s,%s) RETURNING *
                                 """,
                                 (current_org_id(conn), target_staff_id, now_iso, gps_ok, today)
@@ -6881,8 +6930,8 @@ class Handler(SimpleHTTPRequestHandler):
             week_start = get_monday_of_current_week()
             with db() as conn:
                 if PG_MODE:
-                    conn.execute("UPDATE public.staff_schedules SET acknowledged=true WHERE staff_id=%s AND week_start=%s AND weekday=%s", (self.staff_id, week_start, day))
-                    row = conn.execute("SELECT * FROM public.staff_schedules WHERE staff_id=%s AND week_start=%s AND weekday=%s LIMIT 1", (self.staff_id, week_start, day)).fetchone()
+                    conn.execute("UPDATE staff_schedules SET acknowledged=true WHERE staff_id=%s AND week_start=%s AND weekday=%s", (self.staff_id, week_start, day))
+                    row = conn.execute("SELECT * FROM staff_schedules WHERE staff_id=%s AND week_start=%s AND weekday=%s LIMIT 1", (self.staff_id, week_start, day)).fetchone()
                 else:
                     conn.execute("UPDATE staff_schedules SET published=1 WHERE staff_id=? AND week_start=? AND weekday=?", (int(self.staff_id), week_start, day))
                     row = conn.execute("SELECT * FROM staff_schedules WHERE staff_id=? AND week_start=? AND weekday=? LIMIT 1", (int(self.staff_id), week_start, day)).fetchone()
@@ -6924,7 +6973,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if PG_MODE:
                     row = conn.execute(
                         """
-                        INSERT INTO public.time_off_requests(organization_id, staff_id, start_date, end_date, reason, status, submitted_at, approval_token, approval_token_expires_at)
+                        INSERT INTO time_off_requests(organization_id, staff_id, start_date, end_date, reason, status, submitted_at, approval_token, approval_token_expires_at)
                         VALUES (%s,%s,%s,%s,%s,'pending',%s,%s,%s) RETURNING *
                         """,
                         (current_org_id(conn), self.staff_id, start_date, end_date, reason, submitted, approval_token, expiry)
@@ -6971,12 +7020,12 @@ class Handler(SimpleHTTPRequestHandler):
                 if PG_MODE:
                     row = conn.execute(
                         """
-                        INSERT INTO public.shift_swap_requests(organization_id, requester_id, shift_date, reason, status, posted_at)
+                        INSERT INTO shift_swap_requests(organization_id, requester_id, shift_date, reason, status, posted_at)
                         VALUES (%s,%s,%s,%s,'open',%s) RETURNING *
                         """,
                         (current_org_id(conn), self.staff_id, shift_date, reason, posted)
                     ).fetchone()
-                    req_row = conn.execute("SELECT staff_name FROM public.staff_members WHERE id=%s", (self.staff_id,)).fetchone()
+                    req_row = conn.execute("SELECT staff_name FROM staff_members WHERE id=%s", (self.staff_id,)).fetchone()
                     requester_name = rowdict(req_row).get("staff_name") if req_row else "Unknown"
                 else:
                     cur = conn.execute(
@@ -7015,7 +7064,7 @@ class Handler(SimpleHTTPRequestHandler):
             swap_id = claim_match.group(1)
             with db() as conn:
                 if PG_MODE:
-                    swap = conn.execute("SELECT * FROM public.shift_swap_requests WHERE id=%s LIMIT 1", (swap_id,)).fetchone()
+                    swap = conn.execute("SELECT * FROM shift_swap_requests WHERE id=%s LIMIT 1", (swap_id,)).fetchone()
                 else:
                     swap = conn.execute("SELECT * FROM shift_swap_requests WHERE id=? LIMIT 1", (int(swap_id),)).fetchone()
                 
@@ -7032,8 +7081,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return True
                 
                 if PG_MODE:
-                    conn.execute("UPDATE public.shift_swap_requests SET status='claimed', claimed_by_id=%s WHERE id=%s", (self.staff_id, swap_id))
-                    updated = conn.execute("SELECT s.*, m.staff_name FROM public.shift_swap_requests s JOIN public.staff_members m ON s.requester_id = m.id WHERE s.id=%s LIMIT 1", (swap_id,)).fetchone()
+                    conn.execute("UPDATE shift_swap_requests SET status='claimed', claimed_by_id=%s WHERE id=%s", (self.staff_id, swap_id))
+                    updated = conn.execute("SELECT s.*, m.staff_name FROM shift_swap_requests s JOIN staff_members m ON s.requester_id = m.id WHERE s.id=%s LIMIT 1", (swap_id,)).fetchone()
                 else:
                     conn.execute("UPDATE shift_swap_requests SET status='claimed', claimed_by_id=? WHERE id=?", (int(self.staff_id), int(swap_id)))
                     updated = conn.execute("SELECT s.*, m.staff_name FROM shift_swap_requests s JOIN staff_members m ON s.requester_id = m.id WHERE s.id=? LIMIT 1", (int(swap_id),)).fetchone()
@@ -7063,7 +7112,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return True
             with db() as conn:
                 if PG_MODE:
-                    conn.execute("UPDATE public.staff_members SET expo_push_token=%s WHERE id=%s", (token, self.staff_id))
+                    conn.execute("UPDATE staff_members SET expo_push_token=%s WHERE id=%s", (token, self.staff_id))
                 else:
                     conn.execute("UPDATE staff_members SET expo_push_token=? WHERE id=?", (token, int(self.staff_id)))
                 conn.commit()
@@ -7087,8 +7136,8 @@ class Handler(SimpleHTTPRequestHandler):
             
             with db() as conn:
                 if PG_MODE:
-                    conn.execute("UPDATE public.time_off_requests SET status=%s, decided_at=%s, approval_token=NULL WHERE id=%s", (new_status, decided, req_id))
-                    row = conn.execute("SELECT * FROM public.time_off_requests WHERE id=%s LIMIT 1", (req_id,)).fetchone()
+                    conn.execute("UPDATE time_off_requests SET status=%s, decided_at=%s, approval_token=NULL WHERE id=%s", (new_status, decided, req_id))
+                    row = conn.execute("SELECT * FROM time_off_requests WHERE id=%s LIMIT 1", (req_id,)).fetchone()
                 else:
                     conn.execute("UPDATE time_off_requests SET status=?, decided_at=?, approval_token=NULL WHERE id=?", (new_status, decided, int(req_id)))
                     row = conn.execute("SELECT * FROM time_off_requests WHERE id=? LIMIT 1", (int(req_id),)).fetchone()
@@ -7125,7 +7174,7 @@ class Handler(SimpleHTTPRequestHandler):
             
             with db() as conn:
                 if PG_MODE:
-                    prev_shifts = conn.execute("SELECT * FROM public.staff_schedules WHERE week_start=%s", (prev_week_start,)).fetchall()
+                    prev_shifts = conn.execute("SELECT * FROM staff_schedules WHERE week_start=%s", (prev_week_start,)).fetchall()
                 else:
                     prev_shifts = conn.execute("SELECT * FROM staff_schedules WHERE week_start=?", (prev_week_start,)).fetchall()
                 
@@ -7135,12 +7184,12 @@ class Handler(SimpleHTTPRequestHandler):
                 
                 # Delete existing week schedule
                 if PG_MODE:
-                    conn.execute("DELETE FROM public.staff_schedules WHERE week_start=%s", (week_start,))
+                    conn.execute("DELETE FROM staff_schedules WHERE week_start=%s", (week_start,))
                     for sh in prev_shifts:
                         shd = rowdict(sh)
                         conn.execute(
                             """
-                            INSERT INTO public.staff_schedules(organization_id, staff_id, week_start, weekday, shift_type, start_time, end_time, location, acknowledged)
+                            INSERT INTO staff_schedules(organization_id, staff_id, week_start, weekday, shift_type, start_time, end_time, location, acknowledged)
                             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false)
                             """,
                             (current_org_id(conn), shd["staff_id"], week_start, shd["weekday"], shd["shift_type"], shd["start_time"], shd["end_time"], shd["location"])
@@ -7160,8 +7209,8 @@ class Handler(SimpleHTTPRequestHandler):
                 
                 # Return updated schedules
                 if PG_MODE:
-                    staff = conn.execute("SELECT id::text as id, staff_name, avatar_initials, avatar_color FROM public.staff_members WHERE active=true ORDER BY staff_name").fetchall()
-                    shifts = conn.execute("SELECT * FROM public.staff_schedules WHERE week_start=%s", (week_start,)).fetchall()
+                    staff = conn.execute("SELECT id::text as id, staff_name, avatar_initials, avatar_color FROM staff_members WHERE active=true ORDER BY staff_name").fetchall()
+                    shifts = conn.execute("SELECT * FROM staff_schedules WHERE week_start=%s", (week_start,)).fetchall()
                 else:
                     staff = conn.execute("SELECT id, staff_name, avatar_initials, avatar_color FROM staff_members WHERE active=1 ORDER BY staff_name").fetchall()
                     shifts = conn.execute("SELECT * FROM staff_schedules WHERE week_start=?", (week_start,)).fetchall()
@@ -7209,7 +7258,7 @@ class Handler(SimpleHTTPRequestHandler):
                 today = datetime.now(centre_timezone(conn, branch)).date().isoformat()
                 if PG_MODE:
                     row = conn.execute("""
-                        INSERT INTO public.announcements(organization_id, branch_id, title, body, date, priority, active)
+                        INSERT INTO announcements(organization_id, branch_id, title, body, date, priority, active)
                         VALUES (%s,%s,%s,%s,%s,%s,true) RETURNING id
                         """, (current_org_id(conn), branch, title, body, today, priority)).fetchone()
                 else:
@@ -7276,7 +7325,7 @@ class Handler(SimpleHTTPRequestHandler):
                         org_id = current_org_id(conn)
                         conn.execute(
                             """
-                            INSERT INTO public.monthly_expenses(organization_id, month_label, rent_expense, royalty_expense, utilities_expense, misc_expense, misc_details)
+                            INSERT INTO monthly_expenses(organization_id, month_label, rent_expense, royalty_expense, utilities_expense, misc_expense, misc_details)
                             VALUES (%s,%s,%s,%s,%s,%s,%s)
                             ON CONFLICT(organization_id, month_label)
                             DO UPDATE SET rent_expense=excluded.rent_expense, royalty_expense=excluded.royalty_expense,
@@ -7318,16 +7367,16 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         org_id = current_org_id(conn)
                         conn.execute(
-                            "UPDATE public.organizations SET name=%s, slug=%s, updated_at=now() WHERE id=%s",
+                            "UPDATE organizations SET name=%s, slug=%s, updated_at=now() WHERE id=%s",
                             (org_name, org_slug, org_id)
                         )
                         conn.execute(
-                            "UPDATE public.branches SET name=%s, slug=%s, code=%s, updated_at=now() WHERE organization_id=%s",
+                            "UPDATE branches SET name=%s, slug=%s, code=%s, updated_at=now() WHERE organization_id=%s",
                             (branch_name, branch_slug, branch_code, org_id)
                         )
                         conn.execute(
                             """
-                            INSERT INTO public.app_meta(key, value) VALUES (%s, %s)
+                            INSERT INTO app_meta(key, value) VALUES (%s, %s)
                             ON CONFLICT(key) DO UPDATE SET value=excluded.value
                             """,
                             ("center_setup_completed", "1")
@@ -7456,7 +7505,7 @@ class Handler(SimpleHTTPRequestHandler):
                         org_id = current_org_id(conn)
                         conn.execute(
                             """
-                            UPDATE public.organizations
+                            UPDATE organizations
                             SET name=%s, phone=%s, details=%s, subjects_offered=%s, current_month=%s,
                                 operating_start=%s::time, operating_end=%s::time, support_email=%s, updated_at=now()
                             WHERE id=%s
@@ -7476,10 +7525,10 @@ class Handler(SimpleHTTPRequestHandler):
                         if "institution_name" in payload:
                             org_name = str(payload.get("institution_name")).strip()
                             org_slug = slugify_helper(org_name)
-                            conn.execute("UPDATE public.organizations SET name=%s, slug=%s WHERE id=%s", (org_name, org_slug, org_id))
+                            conn.execute("UPDATE organizations SET name=%s, slug=%s WHERE id=%s", (org_name, org_slug, org_id))
                         
                         if "branch_name" in payload or "branch_code" in payload:
-                            row = conn.execute("SELECT name, code FROM public.branches WHERE organization_id=%s ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
+                            row = conn.execute("SELECT name, code FROM branches WHERE organization_id=%s ORDER BY created_at LIMIT 1", (org_id,)).fetchone()
                             existing_name = rowdict(row)["name"] if row else ""
                             existing_code = rowdict(row)["code"] if row else ""
                             new_name = str(payload.get("branch_name", existing_name)).strip()
@@ -7487,7 +7536,7 @@ class Handler(SimpleHTTPRequestHandler):
                             new_slug = slugify_helper(new_name)
                             conn.execute(
                                 """
-                                UPDATE public.branches
+                                UPDATE branches
                                 SET name=%s, code=%s, slug=%s, updated_at=now()
                                 WHERE organization_id=%s
                                 """,
@@ -7541,7 +7590,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         cur = conn.execute(
                             """
-                            INSERT INTO public.rates(organization_id, subject, rate_type, monthly_fee, description)
+                            INSERT INTO rates(organization_id, subject, rate_type, monthly_fee, description)
                             VALUES (%s,%s,%s,%s,%s)
                             RETURNING id::text AS id
                             """,
@@ -7580,7 +7629,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         cur = conn.execute(
                             """
-                            INSERT INTO public.app_users(organization_id, email, display_name, role, active)
+                            INSERT INTO app_users(organization_id, email, display_name, role, active)
                             VALUES (%s,%s,%s,%s,%s)
                             ON CONFLICT (organization_id, email)
                             DO UPDATE SET display_name=excluded.display_name, role=excluded.role,
@@ -7625,7 +7674,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         cur = conn.execute(
                             """
-                            INSERT INTO public.discount_codes(organization_id, code, description, percent_off, amount_off, active)
+                            INSERT INTO discount_codes(organization_id, code, description, percent_off, amount_off, active)
                             VALUES (%s,%s,%s,%s,%s,%s)
                             RETURNING id::text AS id
                             """,
@@ -7713,7 +7762,7 @@ class Handler(SimpleHTTPRequestHandler):
                     branch_id = current_branch_id(conn)
                     if PG_MODE:
                         student = conn.execute(
-                            "SELECT * FROM public.students WHERE id=%s AND organization_id=%s AND branch_id=%s",
+                            "SELECT * FROM students WHERE id=%s AND organization_id=%s AND branch_id=%s",
                             (student_id, org_id, branch_id),
                         ).fetchone()
                     else:
@@ -7732,7 +7781,7 @@ class Handler(SimpleHTTPRequestHandler):
                         existing_import = conn.execute(
                             """
                             SELECT 1
-                            FROM public.payment_import_rows
+                            FROM payment_import_rows
                             WHERE organization_id=%s AND student_id=%s AND month_label=%s
                               AND ABS(amount - %s) < 0.01
                               AND lower(coalesce(description,''))=lower(%s)
@@ -7768,7 +7817,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if PG_MODE:
                             conn.execute(
                                 """
-                                UPDATE public.students
+                                UPDATE students
                                 SET student_name=COALESCE(NULLIF(%s,''), student_name),
                                     parent_guardian=COALESCE(NULLIF(%s,''), parent_guardian),
                                     last_modification=%s,
@@ -7816,7 +7865,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if PG_MODE:
                             conn.execute(
                                 """
-                                INSERT INTO public.payer_aliases(organization_id, student_id, alias, source)
+                                INSERT INTO payer_aliases(organization_id, student_id, alias, source)
                                 VALUES (%s,%s,%s,%s)
                                 ON CONFLICT(student_id, alias) DO NOTHING
                                 """,
@@ -7830,7 +7879,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         cur = conn.execute(
                             """
-                            INSERT INTO public.payment_imports(organization_id, file_name, source)
+                            INSERT INTO payment_imports(organization_id, file_name, source)
                             VALUES (%s,%s,%s)
                             RETURNING id::text AS id
                             """,
@@ -7839,7 +7888,7 @@ class Handler(SimpleHTTPRequestHandler):
                         import_id = cur.fetchone()["id"]
                         conn.execute(
                             """
-                            INSERT INTO public.payment_import_rows(
+                            INSERT INTO payment_import_rows(
                                 import_id, organization_id, student_id, transaction_date, description, amount, source,
                                 month_label, match_score, match_status, notes, applied_at
                             ) VALUES (%s,%s,%s,NULLIF(%s,'')::date,%s,%s,%s,%s,%s,%s,%s,now())
@@ -7909,7 +7958,10 @@ class Handler(SimpleHTTPRequestHandler):
             return
         except Exception as exc:
             import traceback
-            traceback.print_exc()
+            if centre_connection is None:
+                traceback.print_exc()
+            else:
+                print("Centre operation failed", file=sys.stderr)
             self.send_json({"ok": False, "error": f"Internal Server Error: {str(exc)}"}, 500)
             return
         self.send_json({"ok": False, "error": "Not found"}, 404)
@@ -7918,7 +7970,7 @@ class Handler(SimpleHTTPRequestHandler):
         staff_id = str(UUID(raw_id)) if PG_MODE else int(raw_id)
         branch = current_branch_id(conn)
         if PG_MODE:
-            return "public.staff_members", "id=? AND branch_id=? AND organization_id=?", (staff_id, branch, current_org_id(conn))
+            return "staff_members", "id=? AND branch_id=? AND organization_id=?", (staff_id, branch, current_org_id(conn))
         return "staff_members", "id=? AND branch_id=?", (staff_id, branch)
 
     def read_staffbase_profile(self, raw_id, include_rate=False):
@@ -8029,7 +8081,7 @@ class Handler(SimpleHTTPRequestHandler):
             with db() as conn:
                 now_iso = datetime.now().isoformat()
                 if PG_MODE:
-                    conn.execute("UPDATE public.staff_members SET notifications_last_checked_at=now() WHERE id=%s", (self.staff_id,))
+                    conn.execute("UPDATE staff_members SET notifications_last_checked_at=now() WHERE id=%s", (self.staff_id,))
                 else:
                     conn.execute("UPDATE staff_members SET notifications_last_checked_at=? WHERE id=?", (now_iso, int(self.staff_id)))
                 conn.commit()
@@ -8055,10 +8107,10 @@ class Handler(SimpleHTTPRequestHandler):
             week_start = get_monday_of_current_week()
             with db() as conn:
                 if PG_MODE:
-                    conn.execute("DELETE FROM public.staff_schedules WHERE staff_id=%s AND week_start=%s AND weekday=%s", (target_staff_id, week_start, day))
+                    conn.execute("DELETE FROM staff_schedules WHERE staff_id=%s AND week_start=%s AND weekday=%s", (target_staff_id, week_start, day))
                     conn.execute(
                         """
-                        INSERT INTO public.staff_schedules(organization_id, staff_id, week_start, weekday, shift_type, start_time, end_time, location, acknowledged)
+                        INSERT INTO staff_schedules(organization_id, staff_id, week_start, weekday, shift_type, start_time, end_time, location, acknowledged)
                         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false)
                         """,
                         (current_org_id(conn), target_staff_id, week_start, day, stype, start, end, loc)
@@ -8093,10 +8145,10 @@ class Handler(SimpleHTTPRequestHandler):
                 with db() as conn:
                     branch_id = current_branch_id(conn)
                     if PG_MODE:
-                        old_student = conn.execute("SELECT * FROM public.students WHERE id=%s AND organization_id=%s AND branch_id=%s", (restore_match.group(1), current_org_id(conn), branch_id)).fetchone()
+                        old_student = conn.execute("SELECT * FROM students WHERE id=%s AND organization_id=%s AND branch_id=%s", (restore_match.group(1), current_org_id(conn), branch_id)).fetchone()
                         conn.execute(
                             """
-                            UPDATE public.students
+                            UPDATE students
                             SET deleted_at=NULL, deleted_by=NULL, delete_reason=NULL,
                                 last_modification=%s, updated_at=now()
                             WHERE id=%s AND organization_id=%s AND branch_id=%s
@@ -8196,7 +8248,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         conn.execute(
                             """
-                            UPDATE public.rates
+                            UPDATE rates
                             SET subject=%s, rate_type=%s, monthly_fee=%s, description=%s
                             WHERE id=%s AND organization_id=%s
                             """,
@@ -8231,7 +8283,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         conn.execute(
                             """
-                            UPDATE public.discount_codes
+                            UPDATE discount_codes
                             SET code=%s, description=%s, percent_off=%s, amount_off=%s, active=%s
                             WHERE id=%s AND (organization_id=%s OR organization_id IS NULL)
                             """,
@@ -8278,7 +8330,7 @@ class Handler(SimpleHTTPRequestHandler):
                 with db() as conn:
                     existing = None
                     if PG_MODE:
-                        existing = conn.execute("SELECT role, active FROM public.app_users WHERE id=%s AND organization_id=%s", (user_match.group(1), current_org_id(conn))).fetchone()
+                        existing = conn.execute("SELECT role, active FROM app_users WHERE id=%s AND organization_id=%s", (user_match.group(1), current_org_id(conn))).fetchone()
                     else:
                         existing = conn.execute("SELECT role, active FROM users WHERE id=?", (int(user_match.group(1)),)).fetchone()
                     if existing and normalize_role(row_get(existing, "role")) == "Admin" and row_get(existing, "active", True):
@@ -8287,7 +8339,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if PG_MODE:
                         conn.execute(
                             """
-                            UPDATE public.app_users
+                            UPDATE app_users
                             SET email=%s, display_name=%s, role=%s, active=%s, updated_at=now()
                             WHERE id=%s AND organization_id=%s
                             """,
@@ -8323,7 +8375,7 @@ class Handler(SimpleHTTPRequestHandler):
                 branch_id = current_branch_id(conn)
                 if PG_MODE:
                     old_student = conn.execute(
-                        "SELECT * FROM public.students WHERE id=%s AND organization_id=%s AND branch_id=%s FOR UPDATE",
+                        "SELECT * FROM students WHERE id=%s AND organization_id=%s AND branch_id=%s FOR UPDATE",
                         (match.group(1), current_org_id(conn), branch_id),
                     ).fetchone()
                     if old_student:
@@ -8341,7 +8393,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if PG_MODE:
                     conn.execute(
                         """
-                        UPDATE public.students SET
+                        UPDATE students SET
                             student_name=%s, parent_guardian=%s, status=%s, enrol_date=NULLIF(%s,'')::date,
                             subjects=%s, rate_type=%s, std_monthly_fee=%s, payment_method=%s, phone=%s,
                             email=%s, siblings=%s, notes=%s, last_modification=%s, updated_at=now(),
@@ -8464,7 +8516,7 @@ class Handler(SimpleHTTPRequestHandler):
             ann_id = ann_match.group(1)
             with db() as conn:
                 if PG_MODE:
-                    conn.execute("DELETE FROM public.announcements WHERE id=%s", (ann_id,))
+                    conn.execute("DELETE FROM announcements WHERE id=%s", (ann_id,))
                 else:
                     conn.execute("DELETE FROM announcements WHERE id=?", (int(ann_id),))
                 conn.commit()
@@ -8484,7 +8536,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             with db() as conn:
                 if PG_MODE:
-                    conn.execute("DELETE FROM public.rates WHERE id=%s AND organization_id=%s", (rate_match.group(1), current_org_id(conn)))
+                    conn.execute("DELETE FROM rates WHERE id=%s AND organization_id=%s", (rate_match.group(1), current_org_id(conn)))
                 else:
                     conn.execute("DELETE FROM rates WHERE id=?", (int(rate_match.group(1)),))
                 record_audit(
@@ -8503,7 +8555,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             with db() as conn:
                 if PG_MODE:
-                    conn.execute("DELETE FROM public.discount_codes WHERE id=%s AND (organization_id=%s OR organization_id IS NULL)", (discount_match.group(1), current_org_id(conn)))
+                    conn.execute("DELETE FROM discount_codes WHERE id=%s AND (organization_id=%s OR organization_id IS NULL)", (discount_match.group(1), current_org_id(conn)))
                 else:
                     conn.execute("DELETE FROM discount_codes WHERE id=?", (int(discount_match.group(1)),))
                 record_audit(
@@ -8522,14 +8574,14 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             with db() as conn:
                 if PG_MODE:
-                    existing = conn.execute("SELECT role, active FROM public.app_users WHERE id=%s AND organization_id=%s", (user_match.group(1), current_org_id(conn))).fetchone()
+                    existing = conn.execute("SELECT role, active FROM app_users WHERE id=%s AND organization_id=%s", (user_match.group(1), current_org_id(conn))).fetchone()
                 else:
                     existing = conn.execute("SELECT role, active FROM users WHERE id=?", (int(user_match.group(1)),)).fetchone()
                 if existing and normalize_role(row_get(existing, "role")) == "Admin" and row_get(existing, "active", True) and active_admin_count(conn) <= 1:
                     self.send_json({"ok": False, "error": "At least one active Admin user is required"}, 400)
                     return
                 if PG_MODE:
-                    conn.execute("DELETE FROM public.app_users WHERE id=%s AND organization_id=%s", (user_match.group(1), current_org_id(conn)))
+                    conn.execute("DELETE FROM app_users WHERE id=%s AND organization_id=%s", (user_match.group(1), current_org_id(conn)))
                 else:
                     conn.execute("DELETE FROM users WHERE id=?", (int(user_match.group(1)),))
                 record_audit(
@@ -8548,7 +8600,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             with db() as conn:
                 if PG_MODE:
-                    conn.execute("DELETE FROM public.staff_members WHERE id=%s AND organization_id=%s", (staff_member_match.group(1), current_org_id(conn)))
+                    conn.execute("DELETE FROM staff_members WHERE id=%s AND organization_id=%s", (staff_member_match.group(1), current_org_id(conn)))
                 else:
                     conn.execute("DELETE FROM staff_members WHERE id=?", (int(staff_member_match.group(1)),))
                 record_audit(
@@ -8570,13 +8622,13 @@ class Handler(SimpleHTTPRequestHandler):
         with db() as conn:
             branch_id = current_branch_id(conn)
             if PG_MODE:
-                old_student = conn.execute("SELECT * FROM public.students WHERE id=%s AND organization_id=%s AND branch_id=%s", (match.group(1), current_org_id(conn), branch_id)).fetchone()
+                old_student = conn.execute("SELECT * FROM students WHERE id=%s AND organization_id=%s AND branch_id=%s", (match.group(1), current_org_id(conn), branch_id)).fetchone()
                 if not old_student:
                     self.send_json({"ok": False, "error": "Student was not found"}, 404)
                     return
                 conn.execute(
                     """
-                    UPDATE public.students
+                    UPDATE students
                     SET deleted_at=now(), deleted_by=%s, delete_reason=%s,
                         last_modification=%s, updated_at=now()
                     WHERE id=%s AND organization_id=%s AND branch_id=%s
@@ -8624,13 +8676,18 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if os.getenv("CENTRE_DATABASE_DSN") or os.getenv("CENTRE_CODE"):
+        raise SystemExit("Use centre_server.py for isolated centre credentials")
     if PG_MODE:
         try:
             ensure_pg_defaults()
         except Exception as e:
             import traceback
             print(f"WARNING: Database initialization failed on startup: {e}", file=sys.stderr)
-            traceback.print_exc()
+            if centre_connection is None:
+                traceback.print_exc()
+            else:
+                print("Centre operation failed", file=sys.stderr)
     else:
         init_db(force="--reseed" in sys.argv)
         with db() as conn:

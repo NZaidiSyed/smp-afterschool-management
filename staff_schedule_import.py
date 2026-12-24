@@ -747,7 +747,7 @@ def _create_default_staff_member(conn, pg, branch_id, org_id, name, role_title, 
     if pg:
         row = conn.execute(
             """
-            INSERT INTO public.staff_members(
+            INSERT INTO staff_members(
                 organization_id, branch_id, staff_name, role_title, subject, email,
                 pin, pin_hash, role, avatar_initials, avatar_color, active, notes
             )
@@ -811,7 +811,7 @@ def apply_schedule_workbook_import(
         missing_names = ", ".join(s["name"] for s in preview["new_staff"][:8])
         raise SchedulingError(f"Unmatched staff found ({missing_names}). Enable auto-create staff (PIN 1111) to proceed.")
 
-    email_table = "public.staff_members" if pg else "staff_members"
+    email_table = "staff_members" if pg else "staff_members"
     existing_emails = {
         str(r["email"]).strip().lower()
         for r in conn.execute(f"SELECT email FROM {email_table} WHERE email IS NOT NULL").fetchall()

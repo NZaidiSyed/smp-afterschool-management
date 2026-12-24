@@ -1,3 +1,10 @@
+// Keep all student-related caches in memory for centre sessions.
+const pageCache = new Map();
+function centreStorage() {
+  return document.querySelector("meta[name=centre-session]") ? {
+    getItem: k => pageCache.get(k), setItem: (k,v) => pageCache.set(k,v), removeItem: k => pageCache.delete(k)
+  } : window.localStorage;
+}
 const DEFAULT_RECON_RULES = ["student_name", "parent_name", "payment_amount", "payment_date", "payment_method"];
 const RECON_SESSION_KEY = "smp.reconciliation.pending.v1";
 const RECON_SESSION_TTL_MS = 30 * 60 * 1000;
@@ -73,10 +80,10 @@ const qs = (selector, root = document) => root.querySelector(selector);
 
 function saveReconciliationSession() {
   if (!state.reconciliationPreview?.length) {
-    localStorage.removeItem(RECON_SESSION_KEY);
+    centreStorage().removeItem(RECON_SESSION_KEY);
     return;
   }
-  localStorage.setItem(RECON_SESSION_KEY, JSON.stringify({
+  centreStorage().setItem(RECON_SESSION_KEY, JSON.stringify({
     saved_at: Date.now(),
     file_name: state.reconciliationFileName,
     payment_method: state.reconciliationPaymentMethod,
@@ -89,10 +96,10 @@ function saveReconciliationSession() {
 
 function restoreReconciliationSession() {
   try {
-    const saved = JSON.parse(localStorage.getItem(RECON_SESSION_KEY) || "null");
+    const saved = JSON.parse(centreStorage().getItem(RECON_SESSION_KEY) || "null");
     if (!saved?.rows?.length) return;
     if (Date.now() - Number(saved.saved_at || 0) > RECON_SESSION_TTL_MS) {
-      localStorage.removeItem(RECON_SESSION_KEY);
+      centreStorage().removeItem(RECON_SESSION_KEY);
       return;
     }
     state.reconciliationFileName = saved.file_name || state.reconciliationFileName;
@@ -102,7 +109,7 @@ function restoreReconciliationSession() {
     state.reconciliationSummary = saved.summary || state.reconciliationSummary;
     state.reconciliationPreview = saved.rows || [];
   } catch {
-    localStorage.removeItem(RECON_SESSION_KEY);
+    centreStorage().removeItem(RECON_SESSION_KEY);
   }
 }
 
@@ -110,7 +117,7 @@ function clearReconciliationSession() {
   state.reconciliationPreview = [];
   state.reconciliationSummary = null;
   state.reconciliationSkippedZeroRows = 0;
-  localStorage.removeItem(RECON_SESSION_KEY);
+  centreStorage().removeItem(RECON_SESSION_KEY);
 }
 
 function toast(message) {
@@ -127,6 +134,7 @@ async function api(path, options = {}) {
     headers,
     ...options,
   });
+  if (res.status === 401 && document.querySelector("meta[name=centre-session]")) location.replace("/");
   const text = await res.text();
   let data;
   try {
@@ -143,11 +151,18 @@ async function initAuth() {
     throw new Error("Start the SMP server, then open http://127.0.0.1:8771 in your browser.");
   }
   const res = await fetch("/api/config", { headers: { "Content-Type": "application/json" } });
+  if (res.status === 401 && document.querySelector("meta[name=centre-session]")) location.replace("/");
   const text = await res.text();
   try {
     appConfig = text ? JSON.parse(text) : {};
   } catch (_error) {
     throw new Error("Server configuration could not be loaded. Please restart the SMP server.");
+  }
+  if (appConfig.centre_session) {
+    authSession = { user: { email: appConfig.email } };
+    activeAdminArea = "student";
+    renderAuthState();
+    return true;
   }
   if (!appConfig.auth_required) {
     renderAuthState();
@@ -272,7 +287,7 @@ function renderAuthState() {
   if (accountEmail) accountEmail.textContent = signedIn ? currentUserName() : "Not signed in";
   if (accountRole) accountRole.textContent = signedIn ? currentUserRole() : "";
   if (signOutButton) signOutButton.style.display = signedIn ? "inline-flex" : "none";
-  if (switchButton) switchButton.style.display = signedIn ? "inline-flex" : "none";
+  if (switchButton) switchButton.style.display = signedIn && !appConfig.centre_session ? "inline-flex" : "none";
 }
 
 async function sendMagicLink(event) {
@@ -316,6 +331,11 @@ async function signInWithGoogle() {
 }
 
 async function signOut() {
+  if (appConfig.centre_session) {
+    await api("/api/logout", {method:"POST"});
+    location.replace("/");
+    return;
+  }
   window.localStorage.removeItem("smp_mock_session");
   window.sessionStorage.removeItem("smp_mock_session");
   if (supabaseClient) await supabaseClient.auth.signOut();
@@ -449,7 +469,7 @@ async function load() {
           end: sc.end_time,
         })),
       }));
-    localStorage.setItem('smp_el_cache', JSON.stringify(elCache));
+    centreStorage().setItem('smp_el_cache', JSON.stringify(elCache));
   } catch(e) {}
   if (!state.activeSettingsSubTab) {
     state.activeSettingsSubTab = 'centre';
@@ -464,19 +484,19 @@ async function load() {
 
   // Bootstrap state.staff from staffbase localStorage data so the staff views
   // in index.html reflect real data even before the iframe fires any messages.
-  // Server data (if present) takes priority over localStorage.
+  // Server data takes priority over the local cache.
   if (!state.staff) state.staff = { members: [], schedules: [], punches: [], weekdays: [] };
   try {
-    const sbUsers = JSON.parse(localStorage.getItem('sb_users') || 'null');
+    const sbUsers = JSON.parse(centreStorage().getItem('sb_users') || 'null');
     if (sbUsers && !state.staff.members?.length) {
       state.staff.members = sbUsersToStaffMembers(sbUsers);
     }
-    const sbSchedule = JSON.parse(localStorage.getItem('sb_schedule') || 'null');
+    const sbSchedule = JSON.parse(centreStorage().getItem('sb_schedule') || 'null');
     if (sbSchedule && !state.staff.schedules?.length) {
       state.staff.schedules = sbScheduleToStaffSchedules(sbSchedule);
       if (sbSchedule.openDays?.length) state.staff.weekdays = sbSchedule.openDays;
     }
-    const sbClock = JSON.parse(localStorage.getItem('sb_clock_data') || 'null');
+    const sbClock = JSON.parse(centreStorage().getItem('sb_clock_data') || 'null');
     if (sbClock) {
       state.staff.punches = sbClockToStaffPunches(sbClock);
     }
@@ -489,6 +509,14 @@ async function load() {
 
 function applyRoleTabVisibility() {
   const role = String(currentUserRole() || "").toLowerCase();
+  if (appConfig.centre_session && ["owner","admin","office manager"].includes(role) && !qs("#centreSchedule")) {
+    const link = document.createElement("a");
+    link.href = "/staff-scheduler.html";
+    link.id = "centreSchedule";
+    link.className = "file-button";
+    link.textContent = "Schedule & messages";
+    qs("#signOut").before(link);
+  }
   const isStaff = role === "staff";
   
   const reconTab = document.querySelector('.tab[data-tab="reconciliation"]');
@@ -498,7 +526,7 @@ function applyRoleTabVisibility() {
   if (batchTab) batchTab.style.display = isStaff ? "none" : "inline-flex";
 
   const settingsTab = document.querySelector('.tab[data-tab="settings"]');
-  if (settingsTab) settingsTab.style.display = isStaff ? "none" : "inline-flex";
+  if (settingsTab) settingsTab.style.display = isStaff || (appConfig.centre_session && !["owner","admin"].includes(role)) ? "none" : "inline-flex";
 
   const plTab = document.querySelector('.tab[data-tab="pl"]');
   if (plTab) {
@@ -557,6 +585,7 @@ function renderAll() {
 }
 
 function hasStaffAccess() {
+  if (appConfig.centre_session) return false;
   const role = String(state.current_user?.role || "").toLowerCase();
   return Boolean(state.can_access_staff || ["admin", "administrator", "owner", "principal_owner", "office manager", "office_manager", "manager", "staff", "office assistant", "office_assistant"].includes(role));
 }
@@ -736,7 +765,7 @@ function saveTeacherAssignmentsToLocalStorage() {
         studentName: entry.student_name,
       })));
   });
-  localStorage.setItem("smp_roster_teacher_assignments", JSON.stringify(results));
+  centreStorage().setItem("smp_roster_teacher_assignments", JSON.stringify(results));
 }
 
 function presenceTeacherAssignments(tableEntries, slots) {
@@ -2103,10 +2132,10 @@ function renderBillingAndAccess() {
 // Each entry: { id, userId, userEmail, userName, originalRole, delegatedRole, delegatedBy, delegatedAt, active }
 
 function getDelegations() {
-  try { return JSON.parse(localStorage.getItem('sb_delegations') || '[]'); } catch { return []; }
+  try { return JSON.parse(centreStorage().getItem('sb_delegations') || '[]'); } catch { return []; }
 }
 function saveDelegations(list) {
-  localStorage.setItem('sb_delegations', JSON.stringify(list));
+  centreStorage().setItem('sb_delegations', JSON.stringify(list));
 }
 
 function isMasterAdmin() {
@@ -4483,6 +4512,7 @@ function sbClockToStaffPunches(sbClockData) {
 // Pushes current school settings into the staffbase iframe so it stays in sync
 // when the manager updates subjects, operating hours, or the school name.
 function pushSettingsToStaffbase() {
+  if (appConfig.centre_session) return;
   const frame = qs("#staffbaseFrame");
   if (!frame?.contentWindow || frame.getAttribute("src") === "about:blank") return;
   const subjects = (state.settings?.subjects_offered || "")
@@ -4511,10 +4541,11 @@ function pushSettingsToStaffbase() {
     operating_end: state.settings?.operating_end || '20:00',
     support_email: state.settings?.support_email || 'support@smp.edu',
     el_students: elStudents,
-  }, '*');
+  }, location.origin);
 }
 
 window.addEventListener("message", (event) => {
+  if (appConfig.centre_session || event.origin !== location.origin || event.source !== qs("#staffbaseFrame")?.contentWindow) return;
   if (event.data?.type === "logout") {
     signOut();
     return;
@@ -4550,7 +4581,7 @@ window.addEventListener("message", (event) => {
 })().catch((error) => toast(error.message));
 
 // Register Service Worker for PWA
-if ('serviceWorker' in navigator) {
+if ('serviceWorker' in navigator && !document.querySelector('meta[name=centre-session]')) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js')
       .then(reg => {

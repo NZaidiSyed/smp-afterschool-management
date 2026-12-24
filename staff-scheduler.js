@@ -23,6 +23,7 @@
   const staffSessionRequired=sessionParams.get('staff_session')==='1';
   const centreSessionRequired=sessionParams.get('centre')==='1';
   function sessionToken(){
+    if(document.getElementById('centreLogout'))return '';
     if(switchedAccount||staffSessionRequired)return localStorage.getItem('sb_jwt')||'';
     // Reuse the authenticated centre session when embedded in Staff Administration.
     try { const token=new URLSearchParams(parent.location.search).get('access_token');if(token)return token; } catch {}

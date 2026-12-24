@@ -113,8 +113,13 @@ def _minutes_between_hhmm(start_hhmm, end_hhmm, break_minutes=0):
     return max(0, diff)
 
 
+managed_schema = False
+
+
 def ensure_schema(conn, pg=False):
     """Add attendance tracking columns and persistent timesheet approvals safely."""
+    if pg and managed_schema:
+        return
     punch_cols = [
         ("gps_ok", "BOOLEAN NOT NULL DEFAULT TRUE" if pg else "INTEGER NOT NULL DEFAULT 1"),
         ("lat", "DOUBLE PRECISION" if pg else "REAL"),
@@ -129,10 +134,10 @@ def ensure_schema(conn, pg=False):
     ]
     if pg:
         for col, col_def in punch_cols:
-            conn.execute(f"ALTER TABLE public.staff_shift_punches ADD COLUMN IF NOT EXISTS {col} {col_def}")
+            conn.execute(f"ALTER TABLE staff_shift_punches ADD COLUMN IF NOT EXISTS {col} {col_def}")
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS public.staff_timesheet_approvals (
+            CREATE TABLE IF NOT EXISTS staff_timesheet_approvals (
                 scope TEXT NOT NULL,
                 period_start TEXT NOT NULL,
                 period_end TEXT NOT NULL,
@@ -145,15 +150,15 @@ def ensure_schema(conn, pg=False):
             )
             """
         )
-        conn.execute("ALTER TABLE public.staff_timesheet_approvals ADD COLUMN IF NOT EXISTS reviewed_digest TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE staff_timesheet_approvals ADD COLUMN IF NOT EXISTS reviewed_digest TEXT NOT NULL DEFAULT ''")
         roles = {
             r["rolname"]
             for r in conn.execute("SELECT rolname FROM pg_roles WHERE rolname IN ('anon', 'authenticated')").fetchall()
         }
-        conn.execute("ALTER TABLE public.staff_timesheet_approvals ENABLE ROW LEVEL SECURITY")
-        conn.execute("REVOKE ALL ON TABLE public.staff_timesheet_approvals FROM PUBLIC")
+        conn.execute("ALTER TABLE staff_timesheet_approvals ENABLE ROW LEVEL SECURITY")
+        conn.execute("REVOKE ALL ON TABLE staff_timesheet_approvals FROM PUBLIC")
         for role in sorted(roles):
-            conn.execute(f"REVOKE ALL ON TABLE public.staff_timesheet_approvals FROM {role}")
+            conn.execute(f"REVOKE ALL ON TABLE staff_timesheet_approvals FROM {role}")
     else:
         existing = {r["name"] for r in conn.execute("PRAGMA table_info(staff_shift_punches)").fetchall()}
         for col, col_def in punch_cols:
@@ -325,14 +330,14 @@ def record_punch(
     yesterday_str = (local_now.date() - timedelta(days=1)).isoformat()
     now_iso = current_utc.isoformat()
 
-    staff_table = "public.staff_members" if pg else "staff_members"
+    staff_table = "staff_members" if pg else "staff_members"
     b_sql, b_args = _branch_filter_sql(pg=pg, branch_id=branch_id, org_id=org_id)
     staff_key = str(target_staff_id) if pg else int(target_staff_id)
     member = _row(_q(conn, f"SELECT id, staff_name, active FROM {staff_table} WHERE id=? AND {b_sql}", (staff_key, *b_args), pg=pg).fetchone())
     if not member or not bool(member.get("active", 1)):
         raise StaffAttendanceError("Staff member not found or inactive.")
 
-    punch_table = "public.staff_shift_punches" if pg else "staff_shift_punches"
+    punch_table = "staff_shift_punches" if pg else "staff_shift_punches"
     pb_sql, pb_args = _branch_filter_sql(pg=pg, branch_id=branch_id, org_id=org_id)
 
     loc = _evaluate_location(
@@ -368,7 +373,7 @@ def record_punch(
                 _q(
                     conn,
                     """
-                    INSERT INTO public.staff_shift_punches
+                    INSERT INTO staff_shift_punches
                         (organization_id, branch_id, staff_id, punch_date, clock_in, duration_hours,
                          source, notes, gps_ok, lat, lng, distance_m, override_reason, approval_status,
                          approved_by, approved_at)
@@ -448,7 +453,7 @@ def record_punch(
             _q(
                 conn,
                 """
-                UPDATE public.staff_shift_punches
+                UPDATE staff_shift_punches
                 SET clock_out=?, duration_hours=?, gps_ok=?, distance_m=COALESCE(?, distance_m),
                     override_reason=?, approval_status=?, notes=?, updated_at=CURRENT_TIMESTAMP
                 WHERE id=? RETURNING *
@@ -497,7 +502,7 @@ def correct_or_review_punch(
         raise StaffAttendanceError("Unsupported correction action.")
     z = _zone(tz_name)
     now_iso = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
-    punch_table = "public.staff_shift_punches" if pg else "staff_shift_punches"
+    punch_table = "staff_shift_punches" if pg else "staff_shift_punches"
     pb_sql, pb_args = _branch_filter_sql(pg=pg, branch_id=branch_id, org_id=org_id)
 
     if action in {"approve", "reject", "delete"}:
@@ -516,7 +521,7 @@ def correct_or_review_punch(
                 _q(
                     conn,
                     """
-                    UPDATE public.staff_shift_punches
+                    UPDATE staff_shift_punches
                     SET approval_status=?, approved_by=?, approved_at=?, notes=?, updated_at=CURRENT_TIMESTAMP
                     WHERE id=? RETURNING *
                     """,
@@ -590,7 +595,7 @@ def correct_or_review_punch(
                 _q(
                     conn,
                     """
-                    UPDATE public.staff_shift_punches
+                    UPDATE staff_shift_punches
                     SET punch_date=?, clock_in=?, clock_out=?, duration_hours=?,
                         approval_status='approved', approved_by=?, approved_at=?,
                         edited_by=?, edited_at=?, notes=?, updated_at=CURRENT_TIMESTAMP
@@ -624,7 +629,7 @@ def correct_or_review_punch(
             _q(
                 conn,
                 """
-                INSERT INTO public.staff_shift_punches
+                INSERT INTO staff_shift_punches
                     (organization_id, branch_id, staff_id, punch_date, clock_in, clock_out, duration_hours,
                      source, notes, gps_ok, approval_status, approved_by, approved_at, edited_by, edited_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 'manual_correction', ?, FALSE, 'approved', ?, ?, ?, ?)
@@ -673,7 +678,7 @@ def set_timesheet_approval(conn, *, pg=False, scope, ledger, staff_ids, status, 
     if status == "approved" and any(rows[sid]["reviewRequired"] for sid in ids):
         raise StaffAttendanceConflict("Resolve open, missed, and pending punches before approving.")
     now_iso = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
-    table = "public.staff_timesheet_approvals" if pg else "staff_timesheet_approvals"
+    table = "staff_timesheet_approvals" if pg else "staff_timesheet_approvals"
     period = (scope, ledger["periodStart"], ledger["periodEnd"])
 
     for sid in ids:
@@ -704,7 +709,7 @@ def _load_scheduled_shifts(conn, *, pg=False, scope, branch_id, org_id, start_d,
 
     shifts_by_staff_day = {}
     published_weeks = set()
-    sched_weeks_table = "public.scheduler_weeks" if pg else "scheduler_weeks"
+    sched_weeks_table = "scheduler_weeks" if pg else "scheduler_weeks"
     try:
         rows = _q(
             conn,
@@ -737,8 +742,8 @@ def _load_scheduled_shifts(conn, *, pg=False, scope, branch_id, org_id, start_d,
     # Legacy fallback for weeks without a scheduler_weeks publication
     missing_weeks = [w for w in mondays if w not in published_weeks]
     if missing_weeks:
-        legacy_table = "public.staff_schedules" if pg else "staff_schedules"
-        staff_table = "public.staff_members" if pg else "staff_members"
+        legacy_table = "staff_schedules" if pg else "staff_schedules"
+        staff_table = "staff_members" if pg else "staff_members"
         days_map = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
         b_sql, b_args = _branch_filter_sql(pg=pg, branch_id=branch_id, org_id=org_id, alias="m")
         rows = _q(
@@ -806,7 +811,7 @@ def build_ledger(
     z = _zone(tz_name)
     today_local = (now or datetime.now(timezone.utc)).astimezone(z).date().isoformat()
 
-    staff_table = "public.staff_members" if pg else "staff_members"
+    staff_table = "staff_members" if pg else "staff_members"
     b_sql, b_args = _branch_filter_sql(pg=pg, branch_id=branch_id, org_id=org_id)
     members = [
         dict(r)
@@ -826,7 +831,7 @@ def build_ledger(
     # Include staff/office_assistant/managers who have shifts or punches; by default show active staff & office_assistant
     staff_name_map = {str(m["id"]): m.get("staff_name") or "" for m in members}
 
-    punch_table = "public.staff_shift_punches" if pg else "staff_shift_punches"
+    punch_table = "staff_shift_punches" if pg else "staff_shift_punches"
     pb_sql, pb_args = _branch_filter_sql(pg=pg, branch_id=branch_id, org_id=org_id)
     raw_punches = _q(
         conn,
@@ -880,7 +885,7 @@ def build_ledger(
         end_d=end_d,
     )
 
-    approvals_table = "public.staff_timesheet_approvals" if pg else "staff_timesheet_approvals"
+    approvals_table = "staff_timesheet_approvals" if pg else "staff_timesheet_approvals"
     approval_rows = _q(
         conn,
         f"SELECT * FROM {approvals_table} WHERE scope=? AND period_start=? AND period_end=?",
