@@ -1,0 +1,10 @@
+FROM python:3.12-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-15 && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY migrations/ migrations/
+COPY vendor/ vendor/
+COPY app.py attendance.py staff_*.py centre_*.py pilot.py *.css *.js index.html centre-login.html staff-scheduler.html manifest.json ./
+ENV PYTHONDONTWRITEBYTECODE=1
+CMD ["python","pilot.py"]
