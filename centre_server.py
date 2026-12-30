@@ -141,12 +141,36 @@ class Handler(app.Handler):
                           b'<h2>Upload a CSV schedule</h2><p>Use Staff Name, Date, Start, End, Type and Location columns.</p><label>Schedule CSV<input id="importFile" type="file" accept=".csv" required>',data)
             data = re.sub(rb'<label class="checkbox"><input id="importCreateStaff".*?</label>',b'<input type="hidden" id="importCreateStaff"><p>CSV only. Enrol every staff member before importing.</p>',data)
             data = re.sub(rb'<label class="checkbox"><input id="importAutoAvail".*?</label>',b'<input type="hidden" id="importAutoAvail">',data)
-            data = data.replace(b'<body>', b'<body><nav style="padding:1rem"><a href="/">Centre home</a> <button id="centreLogout">Sign out</button></nav><script src="/centre-logout.js"></script>' ).replace(b'id="loginOpen"',b'id="loginOpen" hidden')
-        if name == "centre-login.html" and self.server.local:
-            with app.db() as conn:
-                centre = conn.execute("SELECT name FROM organizations").fetchone()["name"]
+            data = data.replace(b'id="loginOpen"',b'id="loginOpen" hidden')
+        if name in ("centre-login.html", "staff-scheduler.html"):
             import html
-            data = data.replace(b"<h1>Centre sign in</h1>",("<h1>"+html.escape(centre)+"</h1><p>Local UAT &middot; Fictional records only</p>").encode())
+            with app.db() as conn:
+                centre = html.escape(conn.execute("SELECT name FROM organizations").fetchone()["name"])
+            # Reuse the same branding and account controls as the main site.
+            main = (app.ROOT / "index.html").read_text(encoding="utf-8")
+            heading = main[main.index('<header class="topbar">'):main.index('<div class="header-actions">')]
+            heading = heading.replace(">Learning Centre<", ">" + centre + "<")
+            if name == "centre-login.html":
+                intro = main[main.index('<p class="eyebrow">Secure Centre Access'):main.index('<div id="loginPanel"')]
+                data = data.replace(b"<!--branding-->",(heading+"</header>").encode())
+                data = data.replace(b"<!--access-->",intro.encode()).replace(b"{{centre}}",centre.encode())
+            else:
+                user = self.auth_access
+                actions = main[main.index('<div id="accountStatus"'):main.index('<div class="auth-actions">')]
+                actions = actions.replace("account-card collapsed","account-card").replace("Not signed in",html.escape(user["email"]))
+                actions = actions.replace('<em id="accountRole"></em>', '<em id="accountRole">'+html.escape(user["role"])+'</em>')
+                switch = '' if user["role"] == "Staff" else '<button class="ghost header-signout" id="changeModule">Change Module</button>'
+                bar = ('<div id="centreHeader"><template shadowrootmode="open"><link rel="stylesheet" href="/styles.css">'
+                       +heading+'<div class="header-actions">'+actions+'<div class="auth-actions">'+switch+
+                       '<button class="ghost header-signout" id="centreLogout">Sign Out</button></div></div></header></template></div>'
+                       '<script src="/centre-logout.js" defer></script>')
+                data = data.replace(b"<body>",b"<body>"+bar.encode(),1)
+        if name.endswith(".html") and (self.server.local or os.getenv("CENTRE_PILOT")=="1"):
+            notice = b'Fictional records only.' + (b' Data resets on restart.' if not self.server.local else b'')
+            if name == "centre-login.html":
+                data = data.replace(b'<!--notice-->',b'<p class="auth-small-note">'+notice+b'</p>')
+            else:
+                data = data.replace(b'SMP - After School Management Program',b'SMP - After School Management Program &middot; '+notice,1)
         if name == "index.html":
             data = data.replace(b"<head>", b'<head><meta name="centre-session">')
             data = re.sub(rb'<script>.*?</script>|<script src="https:.*?</script>|<link rel="manifest".*?>',

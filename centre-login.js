@@ -1,4 +1,19 @@
-const form = document.querySelector("form");
+const form = document.querySelector("#authForm");
+const activation = document.querySelector("#activate");
+function selectAccess(firstTime) {
+  form.classList.toggle("collapsed", firstTime);
+  activation.classList.toggle("collapsed", !firstTime);
+  for (const id of ["showLogin", "showSignup"]) {
+    const button = document.getElementById(id);
+    const selected = (id === "showSignup") === firstTime;
+    button.classList.toggle("active", selected);
+    button.classList.toggle("ghost", !selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+}
+document.querySelector("#showLogin").onclick = () => selectAccess(false);
+document.querySelector("#showSignup").onclick = document.querySelector("#recover").onclick = () => selectAccess(true);
+selectAccess(false);
 form.addEventListener("submit", async event => {
   event.preventDefault();
   const button = form.querySelector("button");
@@ -29,7 +44,7 @@ document.querySelector("#activate").addEventListener("submit",async event=>{
   try {
     const response=await fetch("/api/activate",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify(Object.fromEntries(new FormData(panel)))});
-    output.textContent=response.ok?"Password set. Sign in above.":"Check your code or request a new one.";
+    output.textContent=response.ok?"Password set. Choose Already Have an Account to sign in.":"Check your code or request a new one.";
   } catch {
     output.textContent="Could not reach your centre. Please try again.";
   } finally {

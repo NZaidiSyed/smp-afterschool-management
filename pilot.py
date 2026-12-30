@@ -45,7 +45,8 @@ def main():
     if any(os.getenv(k) for k in ("DATABASE_URL","CENTRE_ADMIN_DSN","CENTRE_DATABASE_DSN","CENTRE_LOCAL_TEST")):
         raise RuntimeError("Pilot requires a fresh private cluster")
     code = os.environ["PILOT_CODE"]
-    name = CENTRES[code]
+    if code not in CENTRES:
+        raise ValueError("Unknown pilot centre")
     origin = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
     if not origin.startswith("https://") or not origin.endswith(".onrender.com"):
         raise RuntimeError("Expected a Render HTTPS origin")
@@ -74,21 +75,16 @@ def main():
         c.execute("REVOKE CREATE,TEMP ON DATABASE postgres FROM PUBLIC")
         c.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
         envelope = seed(c, code, password, key, public_key)
-    for file in ("centre-login.html","index.html","staff-scheduler.html"):
-        path = Path(file)
-        html = path.read_text(encoding="utf-8")
-        html = html.replace("Centre sign in",name)
-        if file == "centre-login.html":
-            html = html.replace("</head>",f'<meta name="pilot-envelope" content="{envelope}"></head>')
-        start = html.index(">",html.index("<body"))+1
-        banner = f"<aside role='alert'><strong>{name} test site &#183; Fictional records only. Data resets on restart.</strong></aside>"
-        path.write_text(html[:start]+banner+html[start:],encoding="utf-8")
+    path = Path("centre-login.html")
+    html = path.read_text(encoding="utf-8")
+    html = html.replace("</head>",f'<meta name="pilot-envelope" content="{envelope}"></head>')
+    path.write_text(html,encoding="utf-8")
     os.setgroups([])
     os.setgid(web.pw_gid)
     os.setuid(web.pw_uid)
     os.execve(sys.executable,[sys.executable,"centre_server.py"],dict(
         PATH=os.environ["PATH"],PORT=os.environ.get("PORT","10000"),CENTRE_BIND="0.0.0.0",
-        CENTRE_ORIGIN=origin,CENTRE_CODE=code,CENTRE_MFA_KEY=key,SMP_DATA_DIR="/tmp",
+        CENTRE_PILOT="1",CENTRE_ORIGIN=origin,CENTRE_CODE=code,CENTRE_MFA_KEY=key,SMP_DATA_DIR="/tmp",
         CENTRE_DATABASE_DSN=make_conninfo(**local,user="web_"+code,password=password)))
 
 

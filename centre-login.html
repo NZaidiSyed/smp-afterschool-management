@@ -1,18 +1,45 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Centre sign in · AfterSchools</title><link rel="stylesheet" href="/centre-login.css">
-<script src="/centre-login.js" defer></script></head>
-<body><main><div class="brand">AfterSchools</div>
-<h1>Centre sign in</h1><p>Use the account issued by this centre.</p>
-<form><label>Email address<input type="email" name="email" autocomplete="username" required maxlength="254"></label>
-<label>Password<input type="password" name="password" autocomplete="current-password" required maxlength="256"></label>
-<label>Authenticator code<input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" aria-describedby="help"></label>
-<small id="help">Required for centre owners. Enter the six digits from your authenticator app.</small>
-<button>Sign in</button><p id="message" role="alert"></p></form>
-<details><summary>Activate or recover a centre account</summary>
-<form id="activate"><label>Centre email<input name="email" type="email" autocomplete="username" required></label>
-<label>One-time code<input name="code" autocomplete="off" minlength="32" maxlength="32" required></label>
-<label>New password<input type="password" autocomplete="new-password" name="password" minlength="15" maxlength="256" required></label>
-<small>Use at least 15 characters. Your centre administrator can provide a code after confirming your identity.</small>
-<button>Set password</button><p role="status"></p></form></details>
-</main></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SMP - {{centre}}</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/centre-login.css">
+  <script src="/centre-login.js" defer></script>
+</head>
+<body>
+  <!--branding-->
+  <section id="authPanel" class="auth-panel">
+    <div class="auth-card">
+      <!--access-->
+      <form id="authForm" method="post">
+        <div id="loginPanel" class="auth-step">
+          <h3>Login</h3>
+          <p class="muted-note">Sign in with your account for <strong>{{centre}}</strong>.</p>
+        </div>
+        <input id="loginEmail" type="email" name="email" placeholder="Email address" aria-label="Email address" autocomplete="username" required maxlength="254">
+        <input id="loginPassword" type="password" name="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required maxlength="256">
+        <input name="otp" placeholder="Authenticator code (owners only)" aria-label="Authenticator code for owners" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+        <div class="actions auth-submit-row">
+          <button id="passwordLogin" class="primary">Sign In</button>
+          <button type="button" class="ghost" id="recover">Recover Account</button>
+        </div>
+        <p id="message" role="alert"></p>
+      </form>
+      <form id="activate" class="collapsed" method="post">
+        <div id="signupPanel" class="auth-step">
+          <h3>Activate or recover your account</h3>
+          <p class="muted-note">Request a one-time code from your administrator at <strong>{{centre}}</strong>.</p>
+        </div>
+        <input type="email" name="email" placeholder="Email address" aria-label="Email address" autocomplete="username" required>
+        <input name="code" placeholder="One-time code" aria-label="One-time code" autocomplete="off" minlength="32" maxlength="32" required>
+        <input type="password" name="password" placeholder="New password (at least 15 characters)" aria-label="New password" minlength="15" maxlength="256" autocomplete="new-password" required>
+        <div class="actions auth-submit-row"><button class="primary">Set Password</button></div>
+        <p class="muted-note" role="status"></p>
+      </form>
+      <!--notice-->
+    </div>
+  </section>
+</body>
+</html>

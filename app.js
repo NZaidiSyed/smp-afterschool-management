@@ -160,7 +160,7 @@ async function initAuth() {
   }
   if (appConfig.centre_session) {
     authSession = { user: { email: appConfig.email } };
-    activeAdminArea = "student";
+    activeAdminArea = "choice";
     renderAuthState();
     return true;
   }
@@ -509,14 +509,6 @@ async function load() {
 
 function applyRoleTabVisibility() {
   const role = String(currentUserRole() || "").toLowerCase();
-  if (appConfig.centre_session && ["owner","admin","office manager"].includes(role) && !qs("#centreSchedule")) {
-    const link = document.createElement("a");
-    link.href = "/staff-scheduler.html";
-    link.id = "centreSchedule";
-    link.className = "file-button";
-    link.textContent = "Schedule & messages";
-    qs("#signOut").before(link);
-  }
   const isStaff = role === "staff";
   
   const reconTab = document.querySelector('.tab[data-tab="reconciliation"]');
@@ -585,7 +577,7 @@ function renderAll() {
 }
 
 function hasStaffAccess() {
-  if (appConfig.centre_session) return false;
+  if (appConfig.centre_session) return ["Owner", "Admin", "Office Manager"].includes(state.current_user?.role);
   const role = String(state.current_user?.role || "").toLowerCase();
   return Boolean(state.can_access_staff || ["admin", "administrator", "owner", "principal_owner", "office manager", "office_manager", "manager", "staff", "office assistant", "office_assistant"].includes(role));
 }
@@ -650,6 +642,10 @@ function switchAdminArea(area) {
     qs("#centre-setup")?.classList.add("active");
     renderAdminAreas();
     toast("Please complete the One-Time Centre Setup first.");
+    return;
+  }
+  if (appConfig.centre_session && area === "staff") {
+    location.assign("/staff-scheduler.html");
     return;
   }
   activeAdminArea = area;
@@ -2404,6 +2400,7 @@ function staffbaseHours(row) {
 }
 
 function renderStaffAdministration() {
+  if (appConfig.centre_session) return;
   const frame = qs("#staffbaseFrame");
   if (!frame) return;
   const canOpenStaff = hasStaffAccess();

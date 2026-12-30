@@ -201,9 +201,18 @@ class Centres(unittest.TestCase):
 
     def test_signed_in_pages(self):
         for row in self.apps:
-            self.assertIn(b"centre-login.js",self.request(row,"GET","/",Cookie=""))
+            login = self.request(row,"GET","/",Cookie="")
+            for marker in (b"centre-login.js", b"/styles.css", b'auth-card', b'showLogin', b'showSignup', b'Welcome to KUMON SMP Program'):
+                self.assertIn(marker,login)
+            for marker in (b"googleLogin", b"staffbase.html", b"{{centre}}"):
+                self.assertNotIn(marker,login)
+            scheduler = self.request(row,"GET","/staff-scheduler.html")
+            self.assertIn(b"changeModule",scheduler)
+            self.assertIn(b"centreLogout",scheduler)
             page = self.request(row,"GET","/")
             self.assertIn(b"centre-session",page)
+            self.assertIn(b"choiceStudentAdmin",page)
+            self.assertIn(b"choiceStaffAdmin",page)
             self.assertNotIn(b"cdn.jsdelivr",page)
             self.assertNotIn(b"org-uat",page)
             self.assertIn(b"centre_session",self.request(row,"GET","/api/config"))

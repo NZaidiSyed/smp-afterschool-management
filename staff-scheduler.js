@@ -75,7 +75,7 @@
   function issues(checks){return checks.conflicts.length||checks.warnings.length?'<div class="issues"><strong>'+checks.conflicts.length+' conflicts · '+checks.warnings.length+' warnings</strong><ul>'+checks.conflicts.map(c=>'<li>'+safe(c)+'</li>').join('')+checks.warnings.map(c=>'<li>'+safe(c)+'</li>').join('')+'</ul></div>':'<p class="muted">No availability or overlap conflicts detected.</p>';}
   function render(){
     const activeData=data||monthData;
-    $('uatNote').hidden=!activeData.uat;$('loginOpen').hidden=window.parent!==window;$('workspaceLabel').textContent='STAFF ADMINISTRATION'+(activeData.uat?' · LOCAL UAT':'');
+    $('uatNote').hidden=!activeData.uat;$('loginOpen').hidden=!!document.getElementById('centreHeader')||window.parent!==window;$('workspaceLabel').textContent='STAFF ADMINISTRATION'+(activeData.uat?' · LOCAL UAT':'');
     document.body.dataset.schedulerRole=activeData.actor.manager?'manager':'staff';
     $('scheduleTitle').textContent = 'Schedule Builder';
     $('scheduleIntro').textContent = activeData.actor.manager ? 'Plan and publish weekly or monthly team schedules.' : 'View the published team schedule, check availability, and manage shift swaps.';
