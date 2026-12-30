@@ -1,5 +1,9 @@
 """Disposable Render pilot. Never use with real records or an external database."""
+import base64
 import json
+import pyotp
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
 import os
 from pathlib import Path
 import secrets
@@ -19,13 +23,25 @@ ROLES = {"manager": "Office Manager", "admin": "Admin", "teacher": "Staff", "own
 
 def seed(c, code, password, key, users):
     provision(c, code, CENTRES[code], password)
+    factor = pyotp.random_base32()
     for login, role in ROLES.items():
-        account(c, login+"@example.test", users[login], role, key,
-                users["factor"] if role == "Owner" else None)
+        account(c, login+"@example.test", secrets.token_urlsafe(32), role, key,
+                factor if role == "Owner" else None)
+        if not users[login].startswith("$argon2id$"):
+            raise ValueError("Expected a password hash")
+        c.execute("""UPDATE credentials SET password_hash=%s FROM app_users u
+                     WHERE credentials.account=u.id AND u.email=%s""",
+                  (users[login], login+"@example.test"))
     c.execute("""INSERT INTO students(organization_id,branch_id,number,student_name,
         parent_guardian,enrol_date,subjects,rate_type,std_monthly_fee)
         SELECT organization_id,id,1,%s,'Synthetic parent','2026-05-01',ARRAY['Math'],'R',165 FROM branches""",
         (code.title()+" Student",))
+
+
+    public = serialization.load_der_public_key(base64.b64decode(users["public"]))
+    encrypted = public.encrypt(factor.encode(),padding.OAEP(
+        mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=code.encode()))
+    return base64.b64encode(encrypted).decode()
 
 
 def main():
@@ -37,7 +53,7 @@ def main():
     origin = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
     if not origin.startswith("https://") or not origin.endswith(".onrender.com"):
         raise RuntimeError("Expected a Render HTTPS origin")
-    users = json.loads(os.environ.pop("PILOT_USERS"))
+    users = json.loads(os.environ.pop("PILOT_VERIFIERS"))
     pg = pwd.getpwnam("postgres")
     web = pwd.getpwnam("nobody")
     root = Path(tempfile.mkdtemp(prefix="pilot-"))
@@ -61,11 +77,13 @@ def main():
     with psycopg.connect(**local,user="pilot_admin",password=secret,row_factory=dict_row) as c:
         c.execute("REVOKE CREATE,TEMP ON DATABASE postgres FROM PUBLIC")
         c.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
-        seed(c, code, password, key, users)
+        envelope = seed(c, code, password, key, users)
     for file in ("centre-login.html","index.html","staff-scheduler.html"):
         path = Path(file)
         html = path.read_text(encoding="utf-8")
         html = html.replace("Centre sign in",name)
+        if file == "centre-login.html":
+            html = html.replace("</head>",f'<meta name="pilot-envelope" content="{envelope}"></head>')
         start = html.index(">",html.index("<body"))+1
         banner = f"<aside role='alert'><strong>{name} test site &#183; Fictional records only. Data resets on restart.</strong></aside>"
         path.write_text(html[:start]+banner+html[start:],encoding="utf-8")
